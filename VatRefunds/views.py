@@ -6,7 +6,8 @@ from rest_framework import status
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from Users.permissions import IsTenantAdmin
+from Users.permissions import requiere_seccion
+from Employees.models import EmployeeGroup
 
 from .models import VatBeneficiary, VatRefundDetail
 
@@ -44,11 +45,13 @@ def detail_to_dict(item):
         "period": item.period,
         "amount": item.amount,
         "observation": item.observation,
+        "include_in_home_cash": item.include_in_home_cash,
+        "cash_group": ({"id": item.cash_group_id, "nombre": item.cash_group.nombre} if item.cash_group_id else None),
     }
 
 
 class VatBeneficiaryListCreateAPIView(APIView):
-    permission_classes = [IsTenantAdmin]
+    permission_classes = [requiere_seccion("reintegro_iva")]
 
     def get(self, request):
         period = parse_period(request.query_params.get("periodo"))
@@ -86,7 +89,7 @@ class VatBeneficiaryListCreateAPIView(APIView):
 
 
 class VatBeneficiaryDetailAPIView(APIView):
-    permission_classes = [IsTenantAdmin]
+    permission_classes = [requiere_seccion("reintegro_iva")]
 
     def get_item(self, beneficiary_id):
         return VatBeneficiary.objects.filter(id=beneficiary_id).first()
@@ -121,7 +124,7 @@ class VatBeneficiaryDetailAPIView(APIView):
 
 
 class VatRefundDetailListCreateAPIView(APIView):
-    permission_classes = [IsTenantAdmin]
+    permission_classes = [requiere_seccion("reintegro_iva")]
 
     def get_beneficiary(self, beneficiary_id):
         return VatBeneficiary.objects.filter(id=beneficiary_id).first()
@@ -153,6 +156,11 @@ class VatRefundDetailListCreateAPIView(APIView):
             errors["period"] = "Período inválido."
         if amount is None:
             errors["amount"] = "Ingresá un importe mayor a cero."
+        include_in_home_cash = bool(request.data.get("include_in_home_cash", False))
+        cash_group_id = request.data.get("cash_group_id")
+        cash_group = EmployeeGroup.objects.filter(id=cash_group_id).first() if cash_group_id else None
+        if cash_group_id and not cash_group:
+            errors["cash_group_id"] = "Grupo inválido."
         if errors:
             return Response({"detail": "Revisá los datos ingresados.", "errors": errors}, status=400)
         item = VatRefundDetail.objects.create(
@@ -160,12 +168,14 @@ class VatRefundDetailListCreateAPIView(APIView):
             period=period,
             amount=amount,
             observation=str(request.data.get("observation") or "").strip(),
+            include_in_home_cash=include_in_home_cash,
+            cash_group=cash_group,
         )
         return Response(detail_to_dict(item), status=status.HTTP_201_CREATED)
 
 
 class VatRefundDetailAPIView(APIView):
-    permission_classes = [IsTenantAdmin]
+    permission_classes = [requiere_seccion("reintegro_iva")]
 
     def get_item(self, beneficiary_id, detail_id):
         return VatRefundDetail.objects.filter(id=detail_id, beneficiary_id=beneficiary_id).first()
@@ -181,7 +191,15 @@ class VatRefundDetailAPIView(APIView):
         item.period = period
         item.amount = amount
         item.observation = str(request.data.get("observation", item.observation) or "").strip()
-        item.save(update_fields=["period", "amount", "observation", "updated_at"])
+        include_in_home_cash = request.data.get("include_in_home_cash", item.include_in_home_cash)
+        if isinstance(include_in_home_cash, str): include_in_home_cash = include_in_home_cash.lower() in ("true", "1", "yes")
+        cash_group_id = request.data.get("cash_group_id", item.cash_group_id)
+        cash_group = EmployeeGroup.objects.filter(id=cash_group_id).first() if cash_group_id else None
+        if cash_group_id and not cash_group:
+            return Response({"detail": "Grupo inválido."}, status=400)
+        item.include_in_home_cash = bool(include_in_home_cash)
+        item.cash_group = cash_group
+        item.save(update_fields=["period", "amount", "observation", "include_in_home_cash", "cash_group", "updated_at"])
         return Response(detail_to_dict(item))
 
     def delete(self, request, beneficiary_id, detail_id):

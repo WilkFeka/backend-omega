@@ -108,7 +108,10 @@ WSGI_APPLICATION = 'API_Omega.wsgi.application'
 # https://docs.djangoproject.com/en/6.1/ref/settings/#databases
 
 
-# ACA VAMOS AGREGANDO LAS DB QUE VAMOS CREANDO POR CLIENTE
+# Base de datos única compartida por todas las empresas (RE-05).
+# Cada registro empresarial guarda la empresa a la que pertenece
+# (Tenancy.models.TenantScopedModel) y el middleware limita las
+# consultas a la empresa identificada por el dominio.
 
 DATABASES = {
     "default": {
@@ -119,29 +122,8 @@ DATABASES = {
         "HOST": "localhost",
         "PORT": "5432",
     },
-
-    "reyser": {
-        "ENGINE": "django.db.backends.postgresql",
-        "NAME": "omega_reyser",
-        "USER": "omega_admin",
-        "PASSWORD": "@Admin-2020",
-        "HOST": "localhost",
-        "PORT": "5432",
-    },
-
-    "demo": {
-        "ENGINE": "django.db.backends.postgresql",
-        "NAME": "omega_demo",
-        "USER": "omega_admin",
-        "PASSWORD": "@Admin-2020",
-        "HOST": "localhost",
-        "PORT": "5432",
-    },
 }
 
-DATABASE_ROUTERS = [
-    "Tenancy.router.TenantDatabaseRouter"
-]
 # Password validation
 # https://docs.djangoproject.com/en/6.1/ref/settings/#auth-password-validators
 

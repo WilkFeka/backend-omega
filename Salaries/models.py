@@ -3,10 +3,12 @@ from decimal import Decimal
 from django.core.validators import MinValueValidator
 from django.db import models
 
+from Tenancy.models import TenantScopedModel
+
 from Employees.models import Employee
 
 
-class Salary(models.Model):
+class Salary(TenantScopedModel):
 
     employee = models.ForeignKey(
         Employee,
@@ -94,6 +96,22 @@ class Salary(models.Model):
         )
 
     @property
+    def garnishments_total(self):
+        return sum((item.importe for item in self.garnishments.all()), Decimal("0.00"))
+
+    @property
+    def pending_garnishments_total(self):
+        return sum((item.importe for item in self.garnishments.all() if not item.transferred), Decimal("0.00"))
+
+    @property
+    def transferred_garnishments_total(self):
+        return sum((item.importe for item in self.garnishments.all() if item.transferred), Decimal("0.00"))
+
+    @property
+    def company_total_outflow(self):
+        return self.sueldo_total + self.garnishments_total
+
+    @property
     def estado(self):
         if self.anulado:
             return "ANULADO"
@@ -101,7 +119,7 @@ class Salary(models.Model):
         return "LIQUIDADO"
 
 
-class SalaryDiscount(models.Model):
+class SalaryDiscount(TenantScopedModel):
 
     salary = models.ForeignKey(
         Salary,
@@ -127,7 +145,7 @@ class SalaryDiscount(models.Model):
         return f"{self.salary} - {self.descripcion}"
 
 
-class SalaryAdditional(models.Model):
+class SalaryAdditional(TenantScopedModel):
 
     salary = models.ForeignKey(
         Salary,
@@ -151,3 +169,26 @@ class SalaryAdditional(models.Model):
 
     def __str__(self):
         return f"{self.salary} - {self.descripcion}"
+
+
+class SalaryGarnishment(TenantScopedModel):
+    class Type(models.TextChoices):
+        GARNISHMENT = "EMBARGO", "Embargo"
+        SUSPENSION = "SUSPENSION", "Suspensión"
+
+    salary = models.ForeignKey(Salary, on_delete=models.CASCADE, related_name="garnishments")
+    type = models.CharField(max_length=12, choices=Type.choices, default=Type.GARNISHMENT)
+    beneficiary_name = models.CharField(max_length=200)
+    beneficiary_document = models.CharField(max_length=50, blank=True)
+    payment_reference = models.CharField(max_length=120, blank=True)
+    bank_account = models.CharField(max_length=120, blank=True)
+    importe = models.DecimalField(max_digits=14, decimal_places=2, validators=[MinValueValidator(Decimal("0.01"))])
+    transferred = models.BooleanField(default=False)
+    transfer_date = models.DateField(null=True, blank=True)
+    notes = models.CharField(max_length=255, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = "SalaryGarnishments"
+        ordering = ["id"]

@@ -1,14 +1,20 @@
-import traceback
-import pprint as pp
-
 from django.db import IntegrityError, transaction
+from django.db.models import Q
 
 from rest_framework import status
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from .models import Employee, EmployeeGroup, EmployeePosition
-from Users.permissions import IsTenantAdmin
+from .operations import (
+    DarDeBajaEmpleado,
+    DatosInvalidos,
+    ModificarEmpleado,
+    OperacionNoCompletada,
+    ReincorporarEmpleado,
+    RegistrarEmpleado,
+)
+from Users.permissions import requiere_seccion
 
 
 def employee_to_dict(employee):
@@ -23,6 +29,7 @@ def employee_to_dict(employee):
         "fecha_nacimiento": employee.fecha_nacimiento,
         "fecha_ingreso": employee.fecha_ingreso,
         "fecha_baja": employee.fecha_baja,
+        "estado": employee.estado,
         "group": (
             {"id": employee.group_id, "nombre": employee.group.nombre}
             if employee.group_id else None
@@ -34,257 +41,163 @@ def employee_to_dict(employee):
     }
 
 
+def filter_employees(queryset, params):
+    """
+    CU-001-004-001 Buscar empleado: aplica en conjunto la búsqueda por nombre
+    y los filtros por grupo, cargo, gremio y estado.
+    """
+    search = (params.get("search") or "").strip()
+
+    if search:
+        for term in search.split():
+            queryset = queryset.filter(Q(nombre__icontains=term) | Q(apellido__icontains=term))
+
+    if params.get("group"):
+        queryset = queryset.filter(group_id=params["group"])
+
+    if params.get("position"):
+        queryset = queryset.filter(position_id=params["position"])
+
+    if params.get("gremio"):
+        queryset = queryset.filter(gremio__iexact=params["gremio"])
+
+    estado = (params.get("estado") or "").upper()
+
+    if estado == Employee.Estado.ACTIVO:
+        queryset = queryset.filter(fecha_baja__isnull=True)
+    elif estado == Employee.Estado.INACTIVO:
+        queryset = queryset.filter(fecha_baja__isnull=False)
+
+    return queryset
+
+
+def run_operation(operation, request, data, success_status=status.HTTP_200_OK):
+    """Ejecuta una operación de empleado y traduce sus resultados a HTTP."""
+    try:
+        employee = operation.ejecutar(request.user, data)
+
+    except DatosInvalidos as error:
+        return Response(
+            {"detail": error.mensaje, "errors": error.errores},
+            status=status.HTTP_400_BAD_REQUEST
+        )
+
+    except OperacionNoCompletada as error:
+        return Response(
+            {"detail": str(error)},
+            status=status.HTTP_500_INTERNAL_SERVER_ERROR
+        )
+
+    employee = Employee.objects.select_related("group", "position").get(id=employee.id)
+
+    return Response(employee_to_dict(employee), status=success_status)
+
+
+def employee_not_found():
+    return Response(
+        {"detail": "Empleado no encontrado."},
+        status=status.HTTP_404_NOT_FOUND
+    )
+
+
 # ====================== EMPLOYEES ======================
-# GET  /api/employees/
-# POST /api/employees/
+# GET  /api/empleados/?search=&group=&position=&gremio=&estado=
+# POST /api/empleados/
 
 class EmployeeListCreateAPIView(APIView):
 
-    permission_classes = [IsTenantAdmin]
+    permission_classes = [requiere_seccion("empleados", lectura=("prestamos", "sueldos", "usuarios"))]
 
-    # Lista
+    # CU-001-004 Ver lista empleados
     def get(self, request):
-        employees = Employee.objects.select_related("group", "position").all().order_by(
-            "apellido", "nombre"
-        )
+        all_employees = Employee.objects.all()
+
+        employees = filter_employees(
+            all_employees.select_related("group", "position"),
+            request.query_params
+        ).order_by("apellido", "nombre")
 
         data = [employee_to_dict(employee) for employee in employees]
 
+        gremios = sorted(
+            {gremio for gremio in all_employees.values_list("gremio", flat=True) if gremio},
+            key=str.lower
+        )
+
         return Response({
             "count": len(data),
+            "total": all_employees.count(),
+            "gremios": gremios,
             "employees": data
         })
 
-    # Crear
+    # CU-001-001 Registrar empleado
     def post(self, request):
-        data = request.data
-
-        nombre = str(data.get("nombre", "")).strip()
-        apellido = str(data.get("apellido", "")).strip()
-
-        direccion = data.get("direccion")
-        matricula = data.get("matricula")
-        gremio = data.get("gremio")
-        telefono = data.get("telefono")
-
-        fecha_nacimiento = data.get("fecha_nacimiento")
-        fecha_ingreso = data.get("fecha_ingreso")
-        group_id = data.get("group_id")
-        position_id = data.get("position_id")
-
-        errors = {}
-
-        if not nombre:
-            errors["nombre"] = "El nombre es obligatorio."
-
-        if not apellido:
-            errors["apellido"] = "El apellido es obligatorio."
-
-        if not fecha_nacimiento:
-            errors["fecha_nacimiento"] = "La fecha de nacimiento es obligatoria."
-
-        if errors:
-            return Response(
-                {
-                    "detail": "Datos inválidos",
-                    "errors": errors
-                },
-                status=status.HTTP_400_BAD_REQUEST
-            )
-
-        group = None
-        position = None
-
-        if group_id:
-            group = EmployeeGroup.objects.filter(id=group_id).first()
-
-            if not group:
-                return Response(
-                    {"detail": "Grupo no encontrado."},
-                    status=status.HTTP_404_NOT_FOUND
-                )
-
-        if position_id:
-            position = EmployeePosition.objects.filter(id=position_id).first()
-
-            if not position:
-                return Response(
-                    {"detail": "Cargo no encontrado."},
-                    status=status.HTTP_404_NOT_FOUND
-                )
-
-        try:
-            with transaction.atomic():
-                employee = Employee.objects.create(
-                    nombre=nombre,
-                    apellido=apellido,
-                    direccion=direccion or None,
-                    matricula=matricula or None,
-                    gremio=gremio or None,
-                    telefono=telefono or None,
-                    fecha_nacimiento=fecha_nacimiento,
-                    fecha_ingreso=fecha_ingreso or None,
-                    group=group,
-                    position=position
-                )
-
-        except (IntegrityError, ValueError):
-            pp.pprint(traceback.format_exc())
-
-            return Response(
-                {"detail": "No se pudo crear el empleado."},
-                status=status.HTTP_400_BAD_REQUEST
-            )
-
-        return Response(
-            employee_to_dict(employee),
-            status=status.HTTP_201_CREATED
+        return run_operation(
+            RegistrarEmpleado(),
+            request,
+            request.data,
+            success_status=status.HTTP_201_CREATED
         )
 
 
 # ====================== EMPLOYEE DETAIL ======================
-# GET    /api/employees/<id>/
-# PATCH  /api/employees/<id>/
-# DELETE /api/employees/<id>/
+# GET   /api/empleados/<id>/
+# PATCH /api/empleados/<id>/
+#
+# No hay DELETE: la baja es lógica (CU-001-003) y conserva los antecedentes.
 
 class EmployeeDetailAPIView(APIView):
 
-    permission_classes = [IsTenantAdmin]
+    permission_classes = [requiere_seccion("empleados")]
 
-    def get_employee(self, employee_id):
-        return Employee.objects.filter(id=employee_id).first()
-
-    # Detalle
     def get(self, request, employee_id):
-        employee = self.get_employee(employee_id)
+        employee = Employee.objects.select_related("group", "position").filter(id=employee_id).first()
 
         if not employee:
-            return Response(
-                {"detail": "Empleado no encontrado."},
-                status=status.HTTP_404_NOT_FOUND
-            )
+            return employee_not_found()
 
         return Response(employee_to_dict(employee))
 
-    # Modificar
+    # CU-001-002 Modificar empleado
     def patch(self, request, employee_id):
-        employee = self.get_employee(employee_id)
+        employee = Employee.objects.filter(id=employee_id).first()
 
         if not employee:
-            return Response(
-                {"detail": "Empleado no encontrado."},
-                status=status.HTTP_404_NOT_FOUND
-            )
+            return employee_not_found()
 
-        data = request.data
+        return run_operation(ModificarEmpleado(employee), request, request.data)
 
-        if "nombre" in data:
-            nombre = str(data["nombre"]).strip()
 
-            if not nombre:
-                return Response(
-                    {"detail": "El nombre no puede estar vacío."},
-                    status=status.HTTP_400_BAD_REQUEST
-                )
+# ====================== BAJA / REINCORPORACIÓN ======================
+# POST /api/empleados/<id>/baja/
+# POST /api/empleados/<id>/reincorporar/
 
-            employee.nombre = nombre
+class EmployeeDeactivateAPIView(APIView):
 
-        if "apellido" in data:
-            apellido = str(data["apellido"]).strip()
+    permission_classes = [requiere_seccion("empleados")]
 
-            if not apellido:
-                return Response(
-                    {"detail": "El apellido no puede estar vacío."},
-                    status=status.HTTP_400_BAD_REQUEST
-                )
-
-            employee.apellido = apellido
-
-        if "direccion" in data:
-            employee.direccion = data["direccion"] or None
-
-        if "matricula" in data:
-            employee.matricula = data["matricula"] or None
-
-        if "gremio" in data:
-            employee.gremio = data["gremio"] or None
-
-        if "telefono" in data:
-            employee.telefono = data["telefono"] or None
-
-        if "fecha_nacimiento" in data:
-            if not data["fecha_nacimiento"]:
-                return Response(
-                    {"detail": "La fecha de nacimiento no puede estar vacía."},
-                    status=status.HTTP_400_BAD_REQUEST
-                )
-
-            employee.fecha_nacimiento = data["fecha_nacimiento"]
-
-        if "fecha_ingreso" in data:
-            employee.fecha_ingreso = data["fecha_ingreso"] or None
-
-        if "fecha_baja" in data:
-            employee.fecha_baja = data["fecha_baja"] or None
-
-        if "group_id" in data:
-            group_id = data["group_id"]
-
-            if group_id:
-                group = EmployeeGroup.objects.filter(id=group_id).first()
-
-                if not group:
-                    return Response(
-                        {"detail": "Grupo no encontrado."},
-                        status=status.HTTP_404_NOT_FOUND
-                    )
-
-                employee.group = group
-            else:
-                employee.group = None
-
-        if "position_id" in data:
-            position_id = data["position_id"]
-
-            if position_id:
-                position = EmployeePosition.objects.filter(id=position_id).first()
-
-                if not position:
-                    return Response(
-                        {"detail": "Cargo no encontrado."},
-                        status=status.HTTP_404_NOT_FOUND
-                    )
-
-                employee.position = position
-            else:
-                employee.position = None
-
-        try:
-            employee.save()
-
-        except (IntegrityError, ValueError):
-            pp.pprint(traceback.format_exc())
-
-            return Response(
-                {"detail": "No se pudo actualizar el empleado."},
-                status=status.HTTP_400_BAD_REQUEST
-            )
-
-        return Response(employee_to_dict(employee))
-
-    # Eliminar
-    def delete(self, request, employee_id):
-        employee = self.get_employee(employee_id)
+    # CU-001-003 Baja empleado
+    def post(self, request, employee_id):
+        employee = Employee.objects.filter(id=employee_id).first()
 
         if not employee:
-            return Response(
-                {"detail": "Empleado no encontrado."},
-                status=status.HTTP_404_NOT_FOUND
-            )
+            return employee_not_found()
 
-        employee.delete()
+        return run_operation(DarDeBajaEmpleado(employee), request, request.data)
 
-        return Response(status=status.HTTP_204_NO_CONTENT)
+
+class EmployeeReactivateAPIView(APIView):
+
+    permission_classes = [requiere_seccion("empleados")]
+
+    def post(self, request, employee_id):
+        employee = Employee.objects.filter(id=employee_id).first()
+
+        if not employee:
+            return employee_not_found()
+
+        return run_operation(ReincorporarEmpleado(employee), request, request.data)
 
 
 # ====================== EMPLOYEE GROUPS ======================
@@ -299,7 +212,7 @@ def group_to_dict(group):
 
 class EmployeeGroupListCreateAPIView(APIView):
 
-    permission_classes = [IsTenantAdmin]
+    permission_classes = [requiere_seccion("empleados", lectura=("gastos", "inicio", "reintegro_iva", "sueldos", "prestamos"))]
 
     def get(self, request):
         groups = EmployeeGroup.objects.all().order_by("nombre")
@@ -327,7 +240,7 @@ class EmployeeGroupListCreateAPIView(APIView):
 
 class EmployeeGroupDetailAPIView(APIView):
 
-    permission_classes = [IsTenantAdmin]
+    permission_classes = [requiere_seccion("empleados")]
 
     def get_group(self, group_id):
         return EmployeeGroup.objects.filter(id=group_id).first()
@@ -385,7 +298,7 @@ def position_to_dict(position):
 
 
 class EmployeePositionListCreateAPIView(APIView):
-    permission_classes = [IsTenantAdmin]
+    permission_classes = [requiere_seccion("empleados")]
 
     def get(self, request):
         positions = EmployeePosition.objects.all().order_by("nombre")
@@ -403,7 +316,7 @@ class EmployeePositionListCreateAPIView(APIView):
 
 
 class EmployeePositionDetailAPIView(APIView):
-    permission_classes = [IsTenantAdmin]
+    permission_classes = [requiere_seccion("empleados")]
 
     def get_position(self, position_id):
         return EmployeePosition.objects.filter(id=position_id).first()

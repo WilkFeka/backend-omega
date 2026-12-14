@@ -2,8 +2,11 @@ from decimal import Decimal
 from django.core.validators import MinValueValidator
 from django.db import models
 
+from Tenancy.models import TenantScopedModel
+from Employees.models import EmployeeGroup
 
-class Expense(models.Model):
+
+class Expense(TenantScopedModel):
     class Category(models.TextChoices):
         TAXES = "IMPUESTOS", "Impuestos"
         SERVICES = "SERVICIOS", "Servicios"
@@ -22,6 +25,8 @@ class Expense(models.Model):
     payment_method = models.CharField(max_length=16, choices=PaymentMethod.choices, default=PaymentMethod.TRANSFER)
     is_paid = models.BooleanField(default=False)
     paid_at = models.DateField(null=True, blank=True)
+    include_in_home_cash = models.BooleanField(default=False)
+    cash_group = models.ForeignKey(EmployeeGroup, on_delete=models.SET_NULL, null=True, blank=True, related_name="cash_expenses")
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
@@ -31,7 +36,7 @@ class Expense(models.Model):
         indexes = [models.Index(fields=["period", "category"], name="expense_period_category_idx")]
 
 
-class ExpenseAttachment(models.Model):
+class ExpenseAttachment(TenantScopedModel):
     expense = models.ForeignKey(Expense, on_delete=models.CASCADE, related_name="attachments")
     file = models.FileField(upload_to="expenses/receipts/%Y/%m/")
     original_name = models.CharField(max_length=255)
@@ -42,3 +47,15 @@ class ExpenseAttachment(models.Model):
     class Meta:
         db_table = "ExpenseAttachments"
         ordering = ["-created_at", "-id"]
+
+
+class HomeCashSetting(TenantScopedModel):
+    period = models.DateField()
+    starlink_amount = models.DecimalField(max_digits=14, decimal_places=2, default=Decimal("0.00"), validators=[MinValueValidator(Decimal("0.00"))])
+    starlink_group = models.ForeignKey(EmployeeGroup, on_delete=models.SET_NULL, null=True, blank=True, related_name="starlink_cash_settings")
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = "HomeCashSettings"
+        ordering = ["-period"]
+        constraints = [models.UniqueConstraint(fields=["tenant", "period"], name="unique_home_cash_period_per_tenant")]

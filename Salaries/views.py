@@ -11,10 +11,9 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from Employees.models import Employee
-from Tenancy.context import get_tenant_db
-from Users.permissions import IsTenantAdmin
+from Users.permissions import requiere_seccion
 
-from .models import Salary, SalaryAdditional, SalaryDiscount
+from .models import Salary, SalaryAdditional, SalaryDiscount, SalaryGarnishment
 
 
 # ====================== HELPERS ======================
@@ -49,6 +48,10 @@ def additional_to_dict(additional):
     }
 
 
+def garnishment_to_dict(item):
+    return {"id": item.id, "type": item.type, "beneficiary_name": item.beneficiary_name, "beneficiary_document": item.beneficiary_document, "payment_reference": item.payment_reference, "bank_account": item.bank_account, "importe": str(item.importe), "transferred": item.transferred, "transfer_date": item.transfer_date, "notes": item.notes}
+
+
 def salary_to_dict(salary, detail=False):
     data = {
         "id": salary.id,
@@ -70,6 +73,10 @@ def salary_to_dict(salary, detail=False):
         "efectivo": str(salary.efectivo),
 
         "sueldo_total": str(salary.sueldo_total),
+        "garnishments_total": str(salary.garnishments_total),
+        "pending_garnishments_total": str(salary.pending_garnishments_total),
+        "transferred_garnishments_total": str(salary.transferred_garnishments_total),
+        "company_total_outflow": str(salary.company_total_outflow),
 
         "estado": salary.estado,
         "moneda": salary.moneda,
@@ -96,6 +103,7 @@ def salary_to_dict(salary, detail=False):
             additional_to_dict(additional)
             for additional in salary.additionals.all()
         ]
+        data["garnishments"] = [garnishment_to_dict(item) for item in salary.garnishments.all()]
 
     return data
 
@@ -146,7 +154,7 @@ def parse_positive_decimal(value, field):
 
 class SalaryListCreateAPIView(APIView):
 
-    permission_classes = [IsTenantAdmin]
+    permission_classes = [requiere_seccion("sueldos")]
 
     def get(self, request):
         try:
@@ -175,7 +183,8 @@ class SalaryListCreateAPIView(APIView):
             "employee__group"
         ).prefetch_related(
             "discounts",
-            "additionals"
+            "additionals",
+            "garnishments"
         )
 
         salaries_by_employee = {
@@ -247,9 +256,8 @@ class SalaryListCreateAPIView(APIView):
             )
 
         try:
-            db = get_tenant_db()
 
-            with transaction.atomic(using=db):
+            with transaction.atomic():
                 salary = Salary.objects.create(
                     employee=employee,
                     periodo=periodo,
@@ -287,7 +295,7 @@ class SalaryListCreateAPIView(APIView):
 
 class SalaryDetailAPIView(APIView):
 
-    permission_classes = [IsTenantAdmin]
+    permission_classes = [requiere_seccion("sueldos")]
 
     def get_salary(self, salary_id):
         return Salary.objects.filter(
@@ -297,7 +305,8 @@ class SalaryDetailAPIView(APIView):
             "employee__group"
         ).prefetch_related(
             "discounts",
-            "additionals"
+            "additionals",
+            "garnishments"
         ).first()
 
     def get(self, request, salary_id):
@@ -391,9 +400,7 @@ class SalaryDetailAPIView(APIView):
             if "anulado" in data:
                 salary.anulado = bool(data["anulado"])
 
-            db = get_tenant_db()
-
-            with transaction.atomic(using=db):
+            with transaction.atomic():
                 salary.save()
 
         except (IntegrityError, ValueError) as e:
@@ -417,9 +424,7 @@ class SalaryDetailAPIView(APIView):
                 status=status.HTTP_404_NOT_FOUND
             )
 
-        db = get_tenant_db()
-
-        with transaction.atomic(using=db):
+        with transaction.atomic():
             salary.delete()
 
         return Response(status=status.HTTP_204_NO_CONTENT)
@@ -429,7 +434,7 @@ class SalaryDetailAPIView(APIView):
 
 class EmployeeSalaryAPIView(APIView):
 
-    permission_classes = [IsTenantAdmin]
+    permission_classes = [requiere_seccion("sueldos")]
 
     def get(self, request, employee_id):
         employee = Employee.objects.filter(id=employee_id).first()
@@ -468,7 +473,7 @@ class EmployeeSalaryAPIView(APIView):
 
 class SalaryDiscountListCreateAPIView(APIView):
 
-    permission_classes = [IsTenantAdmin]
+    permission_classes = [requiere_seccion("sueldos")]
 
     def get_salary(self, salary_id):
         return Salary.objects.filter(id=salary_id).prefetch_related(
@@ -555,7 +560,7 @@ class SalaryDiscountListCreateAPIView(APIView):
 
 class SalaryDiscountDetailAPIView(APIView):
 
-    permission_classes = [IsTenantAdmin]
+    permission_classes = [requiere_seccion("sueldos")]
 
     def get_discount(self, salary_id, discount_id):
         return SalaryDiscount.objects.filter(
@@ -635,7 +640,7 @@ class SalaryDiscountDetailAPIView(APIView):
 
 class SalaryAdditionalListCreateAPIView(APIView):
 
-    permission_classes = [IsTenantAdmin]
+    permission_classes = [requiere_seccion("sueldos")]
 
     def get_salary(self, salary_id):
         return Salary.objects.filter(id=salary_id).prefetch_related(
@@ -708,7 +713,7 @@ class SalaryAdditionalListCreateAPIView(APIView):
 
 class SalaryAdditionalDetailAPIView(APIView):
 
-    permission_classes = [IsTenantAdmin]
+    permission_classes = [requiere_seccion("sueldos")]
 
     def get_additional(self, salary_id, additional_id):
         return SalaryAdditional.objects.filter(
@@ -762,3 +767,64 @@ class SalaryAdditionalDetailAPIView(APIView):
 
         additional.delete()
         return Response(status=status.HTTP_204_NO_CONTENT)
+
+
+class SalaryGarnishmentListCreateAPIView(APIView):
+    permission_classes = [requiere_seccion("sueldos")]
+
+    def get_salary(self, salary_id):
+        return Salary.objects.filter(id=salary_id).prefetch_related("garnishments").first()
+
+    def get(self, request, salary_id):
+        salary = self.get_salary(salary_id)
+        if not salary: return Response({"detail": "Liquidación no encontrada."}, status=404)
+        return Response({"count": salary.garnishments.count(), "total": str(salary.garnishments_total), "garnishments": [garnishment_to_dict(item) for item in salary.garnishments.all()]})
+
+    def post(self, request, salary_id):
+        salary = self.get_salary(salary_id)
+        if not salary: return Response({"detail": "Liquidación no encontrada."}, status=404)
+        cleaned, error = validate_garnishment(request.data)
+        if error: return Response({"detail": error}, status=400)
+        item = SalaryGarnishment.objects.create(salary=salary, **cleaned)
+        return Response(garnishment_to_dict(item), status=status.HTTP_201_CREATED)
+
+
+class SalaryGarnishmentDetailAPIView(APIView):
+    permission_classes = [requiere_seccion("sueldos")]
+
+    def get_item(self, salary_id, garnishment_id):
+        return SalaryGarnishment.objects.filter(id=garnishment_id, salary_id=salary_id).first()
+
+    def patch(self, request, salary_id, garnishment_id):
+        item = self.get_item(salary_id, garnishment_id)
+        if not item: return Response({"detail": "Embargo o suspensión no encontrado."}, status=404)
+        cleaned, error = validate_garnishment(request.data, item)
+        if error: return Response({"detail": error}, status=400)
+        for field, value in cleaned.items(): setattr(item, field, value)
+        item.save()
+        return Response(garnishment_to_dict(item))
+
+    def delete(self, request, salary_id, garnishment_id):
+        item = self.get_item(salary_id, garnishment_id)
+        if not item: return Response({"detail": "Embargo o suspensión no encontrado."}, status=404)
+        item.delete()
+        return Response(status=status.HTTP_204_NO_CONTENT)
+
+
+def validate_garnishment(data, current=None):
+    item_type = data.get("type", current.type if current else SalaryGarnishment.Type.GARNISHMENT)
+    beneficiary_name = str(data.get("beneficiary_name", current.beneficiary_name if current else "") or "").strip()
+    if item_type not in SalaryGarnishment.Type.values: return None, "Seleccioná un tipo válido."
+    if not beneficiary_name: return None, "El destinatario es obligatorio."
+    try: importe = parse_positive_decimal(data.get("importe", current.importe if current else None), "El importe")
+    except ValueError as error: return None, str(error)
+    transferred = data.get("transferred", current.transferred if current else False)
+    if isinstance(transferred, str): transferred = transferred.lower() in ("true", "1", "yes")
+    transfer_date_raw = data.get("transfer_date", current.transfer_date if current else None)
+    transfer_date = None
+    if transfer_date_raw:
+        try: transfer_date = date.fromisoformat(str(transfer_date_raw))
+        except ValueError: return None, "La fecha de transferencia es inválida."
+    if transferred and not transfer_date: return None, "Indicá cuándo se realizó la transferencia."
+    if not transferred: transfer_date = None
+    return {"type": item_type, "beneficiary_name": beneficiary_name, "beneficiary_document": str(data.get("beneficiary_document", current.beneficiary_document if current else "") or "").strip(), "payment_reference": str(data.get("payment_reference", current.payment_reference if current else "") or "").strip(), "bank_account": str(data.get("bank_account", current.bank_account if current else "") or "").strip(), "importe": importe, "transferred": bool(transferred), "transfer_date": transfer_date, "notes": str(data.get("notes", current.notes if current else "") or "").strip()}, None
