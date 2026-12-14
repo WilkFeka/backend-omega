@@ -10,7 +10,7 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from Employees.models import Employee
-from Users.permissions import IsTenantAdmin
+from Users.permissions import requiere_seccion
 
 from .models import Loan, LoanInstallment
 
@@ -174,7 +174,7 @@ def sync_loan_totals(loan):
 
 
 class LoanListCreateAPIView(APIView):
-    permission_classes = [IsTenantAdmin]
+    permission_classes = [requiere_seccion("prestamos")]
 
     def get(self, request):
         loans = Loan.objects.select_related("employee").prefetch_related("installments").all()
@@ -201,7 +201,7 @@ class LoanListCreateAPIView(APIView):
 
 
 class LoanDetailAPIView(APIView):
-    permission_classes = [IsTenantAdmin]
+    permission_classes = [requiere_seccion("prestamos")]
 
     def get_loan(self, loan_id):
         return Loan.objects.select_related("employee").prefetch_related("installments").filter(id=loan_id).first()
@@ -234,7 +234,7 @@ class LoanDetailAPIView(APIView):
 
 
 class LoanInstallmentDetailAPIView(APIView):
-    permission_classes = [IsTenantAdmin]
+    permission_classes = [requiere_seccion("prestamos")]
 
     @transaction.atomic
     def patch(self, request, loan_id, installment_id):
@@ -303,7 +303,7 @@ class LoanInstallmentDetailAPIView(APIView):
 
 
 class LoanInstallmentListCreateAPIView(APIView):
-    permission_classes = [IsTenantAdmin]
+    permission_classes = [requiere_seccion("prestamos")]
 
     @transaction.atomic
     def post(self, request, loan_id):

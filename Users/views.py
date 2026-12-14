@@ -11,8 +11,16 @@ from rest_framework.decorators import api_view
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
+from Employees.models import Employee
 from Tenancy.models import TenantMembership
-from .permissions import IsTenantAdmin
+
+from .models import SECCIONES, PermissionGroup, normalizar_secciones
+from .permissions import (
+    es_administrador,
+    membership_actual,
+    requiere_seccion,
+    secciones_efectivas,
+)
 
 
 User = get_user_model()
@@ -100,7 +108,8 @@ def login_view(request):
                 "id": request.tenant.id,
                 "name": request.tenant.name,
                 "slug": request.tenant.slug
-            }
+            },
+            "permisos": permisos_de_sesion(request)
         })
 
     except Exception:
@@ -195,7 +204,8 @@ def me(request):
                 "name": request.tenant.name,
                 "slug": request.tenant.slug,
                 "config": request.tenant.config
-            }
+            },
+            "permisos": permisos_de_sesion(request)
         })
 
     except Exception:
@@ -209,8 +219,40 @@ def me(request):
 
 # ====================== HELPERS ======================
 
+def employee_summary(employee):
+    if not employee:
+        return None
+
+    return {
+        "id": employee.id,
+        "nombre": employee.nombre,
+        "apellido": employee.apellido,
+        "estado": employee.estado,
+    }
+
+
+def permisos_de_sesion(request):
+    membership = membership_actual(request)
+
+    return {
+        "administrador": es_administrador(request.user),
+        "secciones": secciones_efectivas(request),
+        "empleado": employee_summary(membership.employee if membership else None),
+    }
+
+
+def group_summary(group):
+    return {"id": group.id, "nombre": group.nombre}
+
+
 def membership_to_dict(membership):
     user = membership.user
+    grupos = list(membership.grupos.all())
+
+    efectivas = set(membership.secciones or [])
+
+    for grupo in grupos:
+        efectivas.update(grupo.secciones or [])
 
     return {
         "id": user.id,
@@ -221,8 +263,103 @@ def membership_to_dict(membership):
         "user_active": user.is_active,
         "membership_active": membership.active,
         "is_staff": user.is_staff,
-        "is_superuser": user.is_superuser
+        "is_superuser": user.is_superuser,
+        "employee": employee_summary(membership.employee),
+        "secciones": membership.secciones or [],
+        "grupos": [group_summary(grupo) for grupo in grupos],
+        "secciones_efectivas": (
+            [clave for clave, *_ in SECCIONES]
+            if es_administrador(user)
+            else [clave for clave, *_ in SECCIONES if clave in efectivas]
+        ),
     }
+
+
+def memberships_queryset(request):
+    return (
+        TenantMembership.objects
+        .filter(tenant=request.tenant)
+        .select_related("user", "employee")
+        .prefetch_related("grupos")
+    )
+
+
+def validar_accesos(request, data, membership=None):
+    """
+    Valida empleado vinculado, secciones y grupos enviados.
+
+    Devuelve (cambios, errores). Solo incluye en `cambios` lo que vino en `data`.
+    """
+    cambios = {}
+    errores = {}
+
+    if "employee_id" in data:
+        employee_id = data.get("employee_id")
+
+        if employee_id in (None, "", 0):
+            cambios["employee"] = None
+        else:
+            employee = Employee.objects.filter(id=employee_id).first()
+
+            if not employee:
+                errores["employee_id"] = "El empleado no existe en esta empresa."
+            else:
+                ocupado = TenantMembership.objects.filter(employee=employee)
+
+                if membership:
+                    ocupado = ocupado.exclude(id=membership.id)
+
+                ocupado = ocupado.select_related("user").first()
+
+                if ocupado:
+                    errores["employee_id"] = (
+                        f"El empleado ya está vinculado al usuario {ocupado.user.username}."
+                    )
+                else:
+                    cambios["employee"] = employee
+
+    if "secciones" in data:
+        secciones, invalidas = normalizar_secciones(data.get("secciones"))
+
+        if invalidas:
+            errores["secciones"] = "Hay secciones inválidas."
+        else:
+            cambios["secciones"] = secciones
+
+    if "grupos" in data:
+        ids = data.get("grupos") or []
+
+        if not isinstance(ids, list):
+            errores["grupos"] = "Formato de grupos inválido."
+        else:
+            grupos = list(PermissionGroup.objects.filter(id__in=ids))
+
+            if len(grupos) != len(set(ids)):
+                errores["grupos"] = "Hay grupos de permisos inexistentes."
+            else:
+                cambios["grupos"] = grupos
+
+    return cambios, errores
+
+
+def aplicar_accesos(membership, cambios):
+    if "employee" in cambios:
+        membership.employee = cambios["employee"]
+
+    if "secciones" in cambios:
+        membership.secciones = cambios["secciones"]
+
+    membership.save()
+
+    if "grupos" in cambios:
+        membership.grupos.set(cambios["grupos"])
+
+
+def validation_error(errors):
+    return Response(
+        {"detail": "Revisá los campos marcados.", "errors": errors},
+        status=status.HTTP_400_BAD_REQUEST
+    )
 
 
 # ====================== USERS ======================
@@ -231,13 +368,11 @@ def membership_to_dict(membership):
 
 class UserListCreateAPIView(APIView):
 
-    permission_classes = [IsTenantAdmin]
+    permission_classes = [requiere_seccion("usuarios")]
 
     # Lista
     def get(self, request):
-        memberships = TenantMembership.objects.using("default").filter(
-            tenant=request.tenant
-        ).select_related("user").order_by(
+        memberships = memberships_queryset(request).order_by(
             "user__first_name",
             "user__last_name",
             "user__username"
@@ -266,7 +401,10 @@ class UserListCreateAPIView(APIView):
         last_name = str(data.get("last_name", "")).strip()
         is_staff = bool(data.get("is_staff", False))
 
-        errors = {}
+        cambios, errors = validar_accesos(request, data)
+
+        if is_staff and not es_administrador(request.user):
+            errors["is_staff"] = "Solo un administrador puede crear otro administrador."
 
         if not username:
             errors["username"] = "El username es obligatorio."
@@ -308,6 +446,8 @@ class UserListCreateAPIView(APIView):
                     active=True
                 )
 
+                aplicar_accesos(membership, cambios)
+
         except IntegrityError:
             pp.pprint(traceback.format_exc())
 
@@ -317,7 +457,7 @@ class UserListCreateAPIView(APIView):
             )
 
         return Response(
-            membership_to_dict(membership),
+            membership_to_dict(memberships_queryset(request).get(id=membership.id)),
             status=status.HTTP_201_CREATED
         )
 
@@ -329,13 +469,10 @@ class UserListCreateAPIView(APIView):
 
 class UserDetailAPIView(APIView):
 
-    permission_classes = [IsTenantAdmin]
+    permission_classes = [requiere_seccion("usuarios")]
 
     def get_membership(self, request, user_id):
-        return TenantMembership.objects.using("default").filter(
-            tenant=request.tenant,
-            user_id=user_id
-        ).select_related("user").first()
+        return memberships_queryset(request).filter(user_id=user_id).first()
 
     # Detalle
     def get(self, request, user_id):
@@ -361,6 +498,25 @@ class UserDetailAPIView(APIView):
 
         user = membership.user
         data = request.data
+
+        # Quien no es administrador no puede tocar administradores ni crearlos
+        if not es_administrador(request.user):
+            if es_administrador(user):
+                return Response(
+                    {"detail": "Solo un administrador puede modificar a otro administrador."},
+                    status=status.HTTP_403_FORBIDDEN
+                )
+
+            if data.get("is_staff"):
+                return Response(
+                    {"detail": "Solo un administrador puede otorgar el rol de administrador."},
+                    status=status.HTTP_403_FORBIDDEN
+                )
+
+        cambios, errores = validar_accesos(request, data, membership)
+
+        if errores:
+            return validation_error(errores)
 
         # Username
         if "username" in data:
@@ -427,7 +583,7 @@ class UserDetailAPIView(APIView):
         try:
             with transaction.atomic(using="default"):
                 user.save(using="default")
-                membership.save(using="default")
+                aplicar_accesos(membership, cambios)
 
         except IntegrityError:
             pp.pprint(traceback.format_exc())
@@ -437,7 +593,7 @@ class UserDetailAPIView(APIView):
                 status=status.HTTP_409_CONFLICT
             )
 
-        return Response(membership_to_dict(membership))
+        return Response(membership_to_dict(self.get_membership(request, user_id)))
 
     # Desactivar acceso al tenant
     def delete(self, request, user_id):
@@ -449,6 +605,12 @@ class UserDetailAPIView(APIView):
                 status=status.HTTP_404_NOT_FOUND
             )
 
+        if es_administrador(membership.user) and not es_administrador(request.user):
+            return Response(
+                {"detail": "Solo un administrador puede desactivar a otro administrador."},
+                status=status.HTTP_403_FORBIDDEN
+            )
+
         if membership.user_id == request.user.id:
             return Response(
                 {"detail": "No podés eliminar tu propio acceso."},
@@ -458,5 +620,145 @@ class UserDetailAPIView(APIView):
         # No eliminamos el User global, solo desactivamos el acceso al tenant.
         membership.active = False
         membership.save(using="default", update_fields=["active"])
+
+        return Response(status=status.HTTP_204_NO_CONTENT)
+
+
+# ====================== PERMISOS ======================
+# GET /api/permisos/secciones/
+
+@api_view(["GET"])
+def sections_catalog(request):
+    if not request.user.is_authenticated:
+        return Response(status=status.HTTP_401_UNAUTHORIZED)
+
+    return Response({
+        "secciones": [
+            {"clave": clave, "nombre": nombre, "descripcion": descripcion, "icono": icono}
+            for clave, nombre, descripcion, icono in SECCIONES
+        ]
+    })
+
+
+def permission_group_to_dict(group):
+    miembros = [
+        {"id": membership.user_id, "username": membership.user.username}
+        for membership in group.memberships.filter(tenant_id=group.tenant_id).select_related("user")
+    ]
+
+    return {
+        "id": group.id,
+        "nombre": group.nombre,
+        "descripcion": group.descripcion,
+        "secciones": group.secciones or [],
+        "miembros": miembros,
+    }
+
+
+def validar_grupo(data, group=None):
+    errores = {}
+    nombre = str(data.get("nombre", group.nombre if group else "")).strip()
+
+    if not nombre:
+        errores["nombre"] = "El nombre es obligatorio."
+    elif len(nombre) > 80:
+        errores["nombre"] = "El nombre no puede superar los 80 caracteres."
+    else:
+        repetido = PermissionGroup.objects.filter(nombre__iexact=nombre)
+
+        if group:
+            repetido = repetido.exclude(id=group.id)
+
+        if repetido.exists():
+            errores["nombre"] = "Ya existe un grupo con ese nombre."
+
+    descripcion = str(data.get("descripcion", group.descripcion if group else "") or "").strip()
+
+    if len(descripcion) > 255:
+        errores["descripcion"] = "La descripción no puede superar los 255 caracteres."
+
+    secciones, invalidas = normalizar_secciones(
+        data.get("secciones", group.secciones if group else [])
+    )
+
+    if invalidas:
+        errores["secciones"] = "Hay secciones inválidas."
+    elif not secciones:
+        errores["secciones"] = "Seleccioná al menos una sección."
+
+    return {"nombre": nombre, "descripcion": descripcion, "secciones": secciones}, errores
+
+
+# GET  /api/permisos/grupos/
+# POST /api/permisos/grupos/
+
+class PermissionGroupListCreateAPIView(APIView):
+
+    permission_classes = [requiere_seccion("usuarios")]
+
+    def get(self, request):
+        groups = PermissionGroup.objects.prefetch_related("memberships__user")
+
+        return Response({
+            "count": groups.count(),
+            "groups": [permission_group_to_dict(group) for group in groups],
+        })
+
+    def post(self, request):
+        datos, errores = validar_grupo(request.data)
+
+        if errores:
+            return validation_error(errores)
+
+        group = PermissionGroup.objects.create(**datos)
+
+        return Response(permission_group_to_dict(group), status=status.HTTP_201_CREATED)
+
+
+# GET    /api/permisos/grupos/<id>/
+# PATCH  /api/permisos/grupos/<id>/
+# DELETE /api/permisos/grupos/<id>/
+
+class PermissionGroupDetailAPIView(APIView):
+
+    permission_classes = [requiere_seccion("usuarios")]
+
+    def get_group(self, group_id):
+        return PermissionGroup.objects.filter(id=group_id).first()
+
+    def get(self, request, group_id):
+        group = self.get_group(group_id)
+
+        if not group:
+            return Response({"detail": "Grupo no encontrado."}, status=status.HTTP_404_NOT_FOUND)
+
+        return Response(permission_group_to_dict(group))
+
+    def patch(self, request, group_id):
+        group = self.get_group(group_id)
+
+        if not group:
+            return Response({"detail": "Grupo no encontrado."}, status=status.HTTP_404_NOT_FOUND)
+
+        datos, errores = validar_grupo(request.data, group)
+
+        if errores:
+            return validation_error(errores)
+
+        for campo, valor in datos.items():
+            setattr(group, campo, valor)
+
+        group.save()
+
+        return Response(permission_group_to_dict(group))
+
+    def delete(self, request, group_id):
+        group = self.get_group(group_id)
+
+        if not group:
+            return Response({"detail": "Grupo no encontrado."}, status=status.HTTP_404_NOT_FOUND)
+
+        # Los usuarios del grupo pierden esas secciones, pero conservan las propias.
+        group.delete()
 
         return Response(status=status.HTTP_204_NO_CONTENT)

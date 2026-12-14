@@ -3,8 +3,11 @@ from decimal import Decimal
 from django.core.validators import MinValueValidator
 from django.db import models
 
+from Tenancy.models import TenantScopedModel
+from Employees.models import EmployeeGroup
 
-class VatBeneficiary(models.Model):
+
+class VatBeneficiary(TenantScopedModel):
     class DeliveryMethod(models.TextChoices):
         CASH = "EFECTIVO", "Efectivo"
         TRANSFER = "TRANSFERENCIA", "Transferencia"
@@ -23,7 +26,7 @@ class VatBeneficiary(models.Model):
         return f"{self.apellido}, {self.nombre}"
 
 
-class VatRefundDetail(models.Model):
+class VatRefundDetail(TenantScopedModel):
     beneficiary = models.ForeignKey(
         VatBeneficiary,
         on_delete=models.CASCADE,
@@ -36,6 +39,8 @@ class VatRefundDetail(models.Model):
         validators=[MinValueValidator(Decimal("0.01"))],
     )
     observation = models.CharField(max_length=255, blank=True)
+    include_in_home_cash = models.BooleanField(default=False)
+    cash_group = models.ForeignKey(EmployeeGroup, on_delete=models.SET_NULL, null=True, blank=True, related_name="cash_vat_refunds")
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 

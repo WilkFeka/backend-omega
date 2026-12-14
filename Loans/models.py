@@ -3,10 +3,12 @@ from decimal import Decimal
 from django.core.validators import MinValueValidator
 from django.db import models
 
+from Tenancy.models import TenantScopedModel
+
 from Employees.models import Employee
 
 
-class Loan(models.Model):
+class Loan(TenantScopedModel):
     class PersonType(models.TextChoices):
         EMPLOYEE = "EMPLEADO", "Empleado"
         EXTERNAL = "EXTERNO", "Persona externa"
@@ -76,7 +78,7 @@ class Loan(models.Model):
             self.save(update_fields=["status", "updated_at"])
 
 
-class LoanInstallment(models.Model):
+class LoanInstallment(TenantScopedModel):
     class Status(models.TextChoices):
         PENDING = "PENDIENTE", "Pendiente"
         PARTIAL = "PARCIAL", "Pagada parcialmente"
