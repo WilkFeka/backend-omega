@@ -29,6 +29,10 @@ class AsistenteNoDisponible(Exception):
     """Única excepción de la IA que conocen los clientes (flujos 4c / 4a)."""
 
 
+class AsistenteDemorado(AsistenteNoDisponible):
+    """La IA está instalada pero no respondió a tiempo: se puede reintentar."""
+
+
 class IAsistenteIA(ABC):
     """Interfaz objetivo: lo que el sandbox necesita de cualquier asistente."""
 
@@ -175,7 +179,8 @@ class OllamaAdapter(IAsistenteIA):
 
     def armarMensajes(self, instrucciones, contexto, instruccion=None):
         """Ida: instrucción + contexto del dominio -> mensajes de chat()."""
-        contenido = "Contexto del escenario (JSON):\n" + json.dumps(contexto, ensure_ascii=False, default=str)
+        compacto = json.dumps(contexto, ensure_ascii=False, default=str, separators=(",", ":"))
+        contenido = "Contexto del escenario (JSON):\n" + compacto
 
         if instruccion is not None:
             contenido += f"\n\nPedido del usuario:\n{instruccion}"
@@ -198,23 +203,39 @@ class OllamaAdapter(IAsistenteIA):
                 messages=mensajes,
                 format=formato,
                 options={"temperature": temperatura, "num_predict": maximo_tokens},
+                keep_alive=settings.OLLAMA_KEEP_ALIVE,
             )
         except Exception as exc:
             # Conexión rechazada, tiempo agotado, modelo inexistente, etc.:
             # los clientes solo ven un error del dominio.
-            raise AsistenteNoDisponible(self.describir_error(exc)) from exc
+            raise self.traducir_error(exc) from exc
 
         return self.leerRespuesta(respuesta)
 
-    def describir_error(self, exc):
+    def precalentar(self):
+        """
+        Carga el modelo y deja procesadas las instrucciones de la propuesta, que
+        son la parte más larga y siempre igual del pedido. Ollama reutiliza ese
+        prefijo, así la primera propuesta real solo procesa el contexto y el pedido.
+        """
+        mensajes = [{"role": "system", "content": INSTRUCCIONES_PROPUESTA}, {"role": "user", "content": ""}]
+        try:
+            self.cliente.chat(model=self.modelo, messages=mensajes, options={"num_predict": 1}, keep_alive=settings.OLLAMA_KEEP_ALIVE)
+        except Exception:
+            pass  # es solo una optimización: si falla, la consulta real informa el error
+
+    def traducir_error(self, exc):
         texto = str(exc).lower()
 
         if "not found" in texto and "model" in texto:
-            return f"El modelo de IA «{self.modelo}» no está instalado en el servidor."
+            return AsistenteNoDisponible(f"El modelo de IA «{self.modelo}» no está instalado en el servidor.")
         if "timed out" in texto or "timeout" in texto:
-            return "La asistencia de IA tardó demasiado en responder."
+            return AsistenteDemorado(
+                "La asistencia de IA tardó demasiado en responder. El servidor puede estar ocupado: "
+                "reintentá en unos segundos o continuá con la configuración manual."
+            )
 
-        return "La asistencia de IA no está disponible en este momento."
+        return AsistenteNoDisponible("La asistencia de IA no está disponible en este momento.")
 
 
 def obtener_asistente() -> IAsistenteIA:

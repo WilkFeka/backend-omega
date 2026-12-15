@@ -13,6 +13,8 @@ CU-004 Omega Sandbox: endpoints.
 Ningún endpoint escribe en sueldos ni gastos: solo leen la base y guardan escenarios.
 """
 
+import threading
+
 from django.conf import settings
 from django.db import transaction
 from rest_framework import status
@@ -34,7 +36,7 @@ from .escenario import (
     parse_periodo,
 )
 from .models import Scenario
-from .services import AsistenteNoDisponible, ExplicarResultadosIA, ProponerCambiosIA
+from .services import AsistenteDemorado, AsistenteNoDisponible, ExplicarResultadosIA, ProponerCambiosIA
 
 
 def error(mensaje, codigo=status.HTTP_400_BAD_REQUEST, **extra):
@@ -75,6 +77,9 @@ class SandboxView(APIView):
     def handle_exception(self, exc):
         if isinstance(exc, EscenarioError):
             return error(exc.mensaje, exc.codigo)
+        if isinstance(exc, AsistenteDemorado):
+            # La IA existe pero no respondió a tiempo: no se la marca como no disponible.
+            return error(str(exc), status.HTTP_504_GATEWAY_TIMEOUT, ia_disponible=True)
         if isinstance(exc, AsistenteNoDisponible):
             return error(str(exc), status.HTTP_503_SERVICE_UNAVAILABLE, ia_disponible=False)
         return super().handle_exception(exc)
@@ -267,6 +272,9 @@ class SandboxAiStatusAPIView(SandboxView):
             modelos = ia.OllamaAdapter().cliente.list()
             nombres = [m.model for m in modelos.models]
             disponible = any(n == settings.OLLAMA_MODEL or n.startswith(settings.OLLAMA_MODEL + ":") for n in nombres)
+            if disponible:
+                # Al abrir el Sandbox se carga el modelo en segundo plano, mientras el usuario arma el escenario.
+                threading.Thread(target=ia.OllamaAdapter().precalentar, daemon=True).start()
             return Response({"disponible": disponible, "modelo": settings.OLLAMA_MODEL})
         except Exception:
             return Response({"disponible": False, "modelo": settings.OLLAMA_MODEL})
