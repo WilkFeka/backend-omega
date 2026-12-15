@@ -116,6 +116,16 @@ class Employee(TenantScopedModel):
     def estado(self):
         return self.Estado.ACTIVO if self.activo else self.Estado.INACTIVO
 
+    def vigente_en(self, inicio, fin):
+        """
+        Indica si la relación laboral estuvo vigente en algún día entre
+        `inicio` y `fin` (ambos incluidos). Se usa para liquidar (CU-002-009).
+        """
+        if self.fecha_ingreso and self.fecha_ingreso > fin:
+            return False
+
+        return self.fecha_baja is None or self.fecha_baja >= inicio
+
     # ------------------------------------------------------------------
     # Operaciones de dominio usadas por OperacionEmpleado.aplicar()
     # ------------------------------------------------------------------

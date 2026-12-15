@@ -3,12 +3,17 @@ from decimal import Decimal
 from django.core.validators import MinValueValidator
 from django.db import models
 
+from Dashboard.composite import RegistroAdministrativo
 from Tenancy.models import TenantScopedModel
 
 from Employees.models import Employee
 
 
-class Loan(TenantScopedModel):
+class Loan(RegistroAdministrativo, TenantScopedModel):
+    """Hoja «Prestamo» del Composite del dashboard (CU-003-003)."""
+
+    rubro_dashboard = "prestamos"
+
     class PersonType(models.TextChoices):
         EMPLOYEE = "EMPLEADO", "Empleado"
         EXTERNAL = "EXTERNO", "Persona externa"
@@ -68,6 +73,31 @@ class Loan(TenantScopedModel):
     @property
     def balance(self):
         return max(self.total_amount - self.paid_amount, Decimal("0"))
+
+    # --- RegistroAdministrativo (dashboard histórico) ---
+
+    def importeComputable(self):
+        return self.total_amount
+
+    def periodoComputable(self):
+        return self.delivery_date.replace(day=1)
+
+    def componenteComputable(self):
+        if self.employee_id:
+            return f"empleado:{self.employee_id}", self.person_name
+
+        return f"externo:{self.external_name.strip().lower()}", f"{self.external_name} (externo)"
+
+    def descripcion(self):
+        return f"Préstamo a {self.person_name}"
+
+    def movimiento(self):
+        return {
+            "fecha": self.delivery_date,
+            "persona": self.person_name + ("" if self.employee_id else " (externo)"),
+            "concepto": f"{self.installment_count} cuota(s)",
+            "detalle": self.get_delivery_method_display(),
+        }
 
     def refresh_status(self):
         if self.status == self.Status.CANCELLED:

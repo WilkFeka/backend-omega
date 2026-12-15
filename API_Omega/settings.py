@@ -10,6 +10,7 @@ For the full list of settings and their values, see
 https://docs.djangoproject.com/en/6.1/ref/settings/
 """
 
+import os
 from pathlib import Path
 
 # Build paths inside the project like this: BASE_DIR / 'subdir'.
@@ -25,30 +26,32 @@ SECRET_KEY = 'django-insecure-6b5yk*(cj5ex5t5(ym4#_@re)dp_gzeo)w1$9b5ekez6#96p*m
 # SECURITY WARNING: don't run with debug turned on in production!
 DEBUG = True
 
+# Cada empresa entra por su subdominio (<slug>.omegasm.com.ar): no hace falta
+# agregar nada acá al dar de alta una empresa nueva.
+DOMINIO_BASE = os.environ.get("OMEGA_DOMINIO_BASE", "omegasm.com.ar")
+
 ALLOWED_HOSTS = [
     "localhost",
     "127.0.0.1",
-    "omegasm.com.ar",
-    "*.omegasm.com.ar",
-    "reyser.omegasm.com.ar",
-    "demo.omegasm.com.ar",
+    f".{DOMINIO_BASE}",  # el punto inicial es el comodín de Django: dominio y subdominios
 ]
+
+# Frontend en desarrollo (ng serve en :4200) y en producción (https).
 CORS_ALLOWED_ORIGINS = [
     "http://localhost:4200",
-    "http://omegasm.com.ar:4200",
-    "http://reyser.omegasm.com.ar:4200",
-    "http://demo.omegasm.com.ar:4200",
-
+]
+CORS_ALLOWED_ORIGIN_REGEXES = [
+    rf"^https?://([a-z0-9-]+\.)?{DOMINIO_BASE.replace('.', r'\.')}(:4200)?$",
 ]
 
 CORS_ALLOW_CREDENTIALS = True
 
 CSRF_TRUSTED_ORIGINS = [
     "http://localhost:4200",
-    "http://omegasm.com.ar:4200",
-    "http://reyser.omegasm.com.ar:4200",
-    "http://demo.omegasm.com.ar:4200",
-
+    f"http://{DOMINIO_BASE}:4200",
+    f"http://*.{DOMINIO_BASE}:4200",
+    f"https://{DOMINIO_BASE}",
+    f"https://*.{DOMINIO_BASE}",
 ]
 
 
@@ -70,6 +73,8 @@ INSTALLED_APPS = [
     'Loans',
     'VatRefunds',
     'Expenses',
+    'Dashboard',
+    'Sandbox',
 ]
 
 MIDDLEWARE = [
@@ -170,3 +175,10 @@ MAILERS = {
         'BACKEND': 'django.core.mail.backends.console.EmailBackend',
     },
 }
+
+
+# Omega Sandbox (CU-004): asistencia opcional de IA mediante Ollama local.
+# En producción (DonWeb) Ollama corre como servicio interno del mismo servidor.
+OLLAMA_HOST = os.environ.get("OLLAMA_HOST", "http://127.0.0.1:11434")
+OLLAMA_MODEL = os.environ.get("OLLAMA_MODEL", "qwen2.5:3b")
+OLLAMA_TIMEOUT = float(os.environ.get("OLLAMA_TIMEOUT", "120"))
