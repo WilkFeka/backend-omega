@@ -39,7 +39,7 @@ def attachment_to_dict(item):
 
 
 def expense_to_dict(item, include_attachments=False):
-    data = {"id": item.id, "period": item.period, "category": item.category, "description": item.description, "amount": item.amount, "observation": item.observation, "copied_from_id": item.copied_from_id, "payment_method": item.payment_method, "is_paid": item.is_paid, "paid_at": item.paid_at, "include_in_home_cash": item.include_in_home_cash, "cash_group": ({"id": item.cash_group_id, "nombre": item.cash_group.nombre} if item.cash_group_id else None), "attachment_count": item.attachments.count()}
+    data = {"id": item.id, "period": item.period, "category": item.category, "description": item.description, "amount": item.amount, "observation": item.observation, "copied_from_id": item.copied_from_id, "payment_method": item.payment_method, "is_paid": item.is_paid, "paid_at": item.paid_at, "include_in_home_cash": item.include_in_home_cash, "cash_group": ({"id": item.cash_group_id, "nombre": item.cash_group.nombre} if item.cash_group_id else None), "employee": ({"id": item.employee_id, "nombre": f"{item.employee.apellido}, {item.employee.nombre}"} if item.employee_id else None), "attachment_count": item.attachments.count()}
     if include_attachments:
         data["attachments"] = [attachment_to_dict(attachment) for attachment in item.attachments.all()]
     return data
@@ -67,6 +67,9 @@ def validate_payload(data, current=None):
     if isinstance(include_in_home_cash, str): include_in_home_cash = include_in_home_cash.lower() in ("true", "1", "yes")
     cash_group_id = data.get("cash_group_id", current.cash_group_id if current else None)
     cash_group = EmployeeGroup.objects.filter(id=cash_group_id).first() if cash_group_id else None
+    # CU-003: vínculo opcional con un empleado, para filtrar el dashboard histórico.
+    employee_id = data.get("employee_id", current.employee_id if current else None)
+    employee = Employee.objects.filter(id=employee_id).first() if employee_id else None
     paid_at = None
     if paid_at_raw:
         try:
@@ -82,8 +85,9 @@ def validate_payload(data, current=None):
     if is_paid and not paid_at: errors["paid_at"] = "Indicá cuándo se realizó el pago."
     if paid_at_raw and not paid_at: errors["paid_at"] = "Fecha de pago inválida."
     if cash_group_id and not cash_group: errors["cash_group_id"] = "Grupo inválido."
+    if employee_id and not employee: errors["employee_id"] = "Empleado inválido."
     if not is_paid: paid_at = None
-    return {"period": period, "category": category, "description": description, "amount": amount, "observation": observation, "payment_method": payment_method, "is_paid": bool(is_paid), "paid_at": paid_at, "include_in_home_cash": bool(include_in_home_cash), "cash_group": cash_group}, errors
+    return {"period": period, "category": category, "description": description, "amount": amount, "observation": observation, "payment_method": payment_method, "is_paid": bool(is_paid), "paid_at": paid_at, "include_in_home_cash": bool(include_in_home_cash), "cash_group": cash_group, "employee": employee}, errors
 
 
 class ExpenseListCreateAPIView(APIView):
@@ -93,7 +97,7 @@ class ExpenseListCreateAPIView(APIView):
         period = parse_period(request.query_params.get("periodo"))
         if not period:
             return Response({"detail": "Período inválido."}, status=400)
-        items = Expense.objects.filter(period=period)
+        items = Expense.objects.filter(period=period).select_related("employee", "cash_group")
         totals = {category: items.filter(category=category).aggregate(value=Sum("amount"))["value"] or Decimal("0") for category in Expense.Category.values}
         payment_totals = {method: items.filter(payment_method=method).aggregate(value=Sum("amount"))["value"] or Decimal("0") for method in Expense.PaymentMethod.values}
         return Response({"period": period, "count": items.count(), "total": sum(totals.values(), Decimal("0")), "totals": totals, "payment_totals": payment_totals, "expenses": [expense_to_dict(item) for item in items]})
@@ -151,7 +155,7 @@ class ExpenseCopyPreviousAPIView(APIView):
         previous_period = add_months(target_period, -1)
         selected = list(Expense.objects.filter(id__in=raw_ids, period=previous_period))
         already_copied = set(Expense.objects.filter(period=target_period, copied_from_id__in=[item.id for item in selected]).values_list("copied_from_id", flat=True))
-        copies = [Expense(period=target_period, category=item.category, description=item.description, amount=None, observation=item.observation, payment_method=item.payment_method, copied_from=item) for item in selected if item.id not in already_copied]
+        copies = [Expense(period=target_period, category=item.category, description=item.description, amount=None, observation=item.observation, payment_method=item.payment_method, employee_id=item.employee_id, copied_from=item) for item in selected if item.id not in already_copied]
         Expense.objects.bulk_create(copies)
         return Response({"created": len(copies), "skipped": len(selected) - len(copies)}, status=status.HTTP_201_CREATED)
 

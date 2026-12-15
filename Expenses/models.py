@@ -2,11 +2,16 @@ from decimal import Decimal
 from django.core.validators import MinValueValidator
 from django.db import models
 
+from Dashboard.composite import RegistroAdministrativo
 from Tenancy.models import TenantScopedModel
-from Employees.models import EmployeeGroup
+from Employees.models import Employee, EmployeeGroup
 
 
-class Expense(TenantScopedModel):
+class Expense(RegistroAdministrativo, TenantScopedModel):
+    """Hoja «Gasto» del Composite del dashboard (CU-003-004)."""
+
+    rubro_dashboard = "gastos"
+
     class Category(models.TextChoices):
         TAXES = "IMPUESTOS", "Impuestos"
         SERVICES = "SERVICIOS", "Servicios"
@@ -27,6 +32,8 @@ class Expense(TenantScopedModel):
     paid_at = models.DateField(null=True, blank=True)
     include_in_home_cash = models.BooleanField(default=False)
     cash_group = models.ForeignKey(EmployeeGroup, on_delete=models.SET_NULL, null=True, blank=True, related_name="cash_expenses")
+    # Vínculo opcional con un empleado (RF-11), para filtrar el dashboard (CU-003-006).
+    employee = models.ForeignKey(Employee, on_delete=models.SET_NULL, null=True, blank=True, related_name="expenses")
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
@@ -34,6 +41,34 @@ class Expense(TenantScopedModel):
         db_table = "Expenses"
         ordering = ["category", "description", "id"]
         indexes = [models.Index(fields=["period", "category"], name="expense_period_category_idx")]
+
+    # --- RegistroAdministrativo (dashboard histórico) ---
+
+    def importeComputable(self):
+        return self.amount or Decimal("0.00")
+
+    def periodoComputable(self):
+        return self.period.replace(day=1)
+
+    def componenteComputable(self):
+        return f"categoria:{self.category}", self.get_category_display()
+
+    def descripcion(self):
+        return self.description
+
+    def movimiento(self):
+        return {
+            "fecha": self.period,
+            "persona": f"{self.employee.apellido}, {self.employee.nombre}" if self.employee_id else "",
+            "concepto": self.description,
+            "detalle": self.get_category_display(),
+        }
+
+    def comprobantes(self):
+        return [
+            {"id": item.id, "nombre": item.original_name, "content_type": item.content_type, "size": item.size}
+            for item in self.attachments.all()
+        ]
 
 
 class ExpenseAttachment(TenantScopedModel):
