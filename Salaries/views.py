@@ -1,19 +1,45 @@
 import traceback
 import pprint as pp
 
-from datetime import date, datetime
-from decimal import Decimal, InvalidOperation
+from datetime import date
 
 from django.db import IntegrityError, models, transaction
+from django.http import FileResponse, HttpResponse
+from django.utils import timezone
 
 from rest_framework import status
+from rest_framework.exceptions import APIException
+from rest_framework.permissions import SAFE_METHODS
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from Employees.models import Employee
 from Users.permissions import requiere_seccion
 
-from .models import Salary, SalaryAdditional, SalaryDiscount, SalaryGarnishment
+from .exporters import exportar_pdf, exportar_xlsx
+from .models import (
+    Salary,
+    SalaryAdditional,
+    SalaryDiscount,
+    SalaryDocument,
+    SalaryGarnishment,
+    SalaryPeriod,
+)
+from .operations import (
+    LiquidacionRechazada,
+    ModificarLiquidacion,
+    OperacionNoCompletada,
+    RegistrarLiquidacion,
+    guardar_documento,
+)
+from .validation import (
+    TAMANIO_MAXIMO_ARCHIVO,
+    leer_entrada,
+    parse_decimal,
+    parse_period,
+    parse_positive_decimal,
+    validate_garnishment,
+)
 
 
 # ====================== HELPERS ======================
@@ -52,6 +78,49 @@ def garnishment_to_dict(item):
     return {"id": item.id, "type": item.type, "beneficiary_name": item.beneficiary_name, "beneficiary_document": item.beneficiary_document, "payment_reference": item.payment_reference, "bank_account": item.bank_account, "importe": str(item.importe), "transferred": item.transferred, "transfer_date": item.transfer_date, "notes": item.notes}
 
 
+def document_to_dict(item):
+    return {
+        "id": item.id,
+        "tipo": item.tipo,
+        "nombre": item.original_name,
+        "content_type": item.content_type,
+        "size": item.size,
+        "created_at": item.created_at,
+    }
+
+
+def period_to_dict(periodo):
+    registro = SalaryPeriod.objects.filter(periodo=periodo).first()
+
+    return {
+        "periodo": periodo.strftime("%Y-%m"),
+        "cerrado": bool(registro and registro.cerrado),
+        "cerrado_at": registro.cerrado_at if registro and registro.cerrado else None,
+        "cerrado_por": registro.cerrado_por if registro and registro.cerrado else "",
+    }
+
+
+def rechazo(error):
+    """Respuesta del flujo 6a: los motivos de la regla que cortó la cadena."""
+    codigo = status.HTTP_409_CONFLICT if error.regla == "sin_duplicado" else status.HTTP_400_BAD_REQUEST
+    return Response(error.to_dict(), status=codigo)
+
+
+def periodo_bloqueado(salary):
+    """Los conceptos y documentos de un período cerrado no se pueden tocar."""
+    if SalaryPeriod.esta_cerrado(salary.periodo):
+        return Response(
+            {"detail": f"El período {salary.periodo:%m/%Y} está cerrado: no admite cambios."},
+            status=status.HTTP_409_CONFLICT
+        )
+
+    return None
+
+
+def nombre_usuario(user):
+    return (user.get_full_name() or user.get_username())[:150]
+
+
 def salary_to_dict(salary, detail=False):
     data = {
         "id": salary.id,
@@ -73,6 +142,7 @@ def salary_to_dict(salary, detail=False):
         "efectivo": str(salary.efectivo),
 
         "sueldo_total": str(salary.sueldo_total),
+        "importe_final": str(salary.sueldo_total),
         "garnishments_total": str(salary.garnishments_total),
         "pending_garnishments_total": str(salary.pending_garnishments_total),
         "transferred_garnishments_total": str(salary.transferred_garnishments_total),
@@ -104,50 +174,9 @@ def salary_to_dict(salary, detail=False):
             for additional in salary.additionals.all()
         ]
         data["garnishments"] = [garnishment_to_dict(item) for item in salary.garnishments.all()]
+        data["documents"] = [document_to_dict(item) for item in salary.documents.all()]
 
     return data
-
-
-def parse_period(value):
-    if not value:
-        today = date.today()
-        return date(today.year, today.month, 1)
-
-    try:
-        if len(value) == 7:
-            parsed = datetime.strptime(value, "%Y-%m").date()
-        else:
-            parsed = datetime.strptime(value, "%Y-%m-%d").date()
-
-        return date(parsed.year, parsed.month, 1)
-
-    except ValueError:
-        raise ValueError("El período debe tener formato YYYY-MM.")
-
-
-def parse_decimal(value, field, default=Decimal("0.00")):
-    if value in (None, ""):
-        return default
-
-    try:
-        amount = Decimal(str(value))
-
-    except InvalidOperation:
-        raise ValueError(f"{field} debe ser un número válido.")
-
-    if amount < 0:
-        raise ValueError(f"{field} no puede ser negativo.")
-
-    return amount
-
-
-def parse_positive_decimal(value, field):
-    amount = parse_decimal(value, field)
-
-    if amount <= 0:
-        raise ValueError(f"{field} debe ser mayor a cero.")
-
-    return amount
 
 
 # ====================== SALARIES ======================
@@ -171,10 +200,15 @@ class SalaryListCreateAPIView(APIView):
         else:
             next_period = date(periodo.year, periodo.month + 1, 1)
 
+        # Mismo criterio que la validación (Employee.vigente_en): la relación laboral estuvo
+        # vigente algún día del período. Se muestran también los que ya tienen liquidación.
         employees = Employee.objects.filter(
-            models.Q(fecha_baja__isnull=True)
-            | models.Q(fecha_baja__gte=next_period)
-        ).order_by("apellido", "nombre")
+            (
+                (models.Q(fecha_ingreso__isnull=True) | models.Q(fecha_ingreso__lt=next_period))
+                & (models.Q(fecha_baja__isnull=True) | models.Q(fecha_baja__gte=periodo))
+            )
+            | models.Q(salaries__periodo=periodo)
+        ).distinct().order_by("apellido", "nombre")
 
         salaries = Salary.objects.filter(
             periodo=periodo
@@ -184,7 +218,8 @@ class SalaryListCreateAPIView(APIView):
         ).prefetch_related(
             "discounts",
             "additionals",
-            "garnishments"
+            "garnishments",
+            "documents"
         )
 
         salaries_by_employee = {
@@ -204,91 +239,31 @@ class SalaryListCreateAPIView(APIView):
 
         return Response({
             "periodo": periodo.strftime("%Y-%m"),
+            "estado_periodo": period_to_dict(periodo),
             "count": len(rows),
             "employees": rows
         })
 
     def post(self, request):
-        data = request.data
-
-        employee_id = data.get("employee_id")
-
-        if not employee_id:
-            return Response(
-                {"detail": "El empleado es obligatorio."},
-                status=status.HTTP_400_BAD_REQUEST
-            )
-
-        employee = Employee.objects.filter(id=employee_id).first()
-
-        if not employee:
-            return Response(
-                {"detail": "Empleado no encontrado."},
-                status=status.HTTP_404_NOT_FOUND
-            )
+        """CU-002: valida (cadena), calcula y registra la liquidación en una transacción."""
+        try:
+            entrada, archivos = leer_entrada(request)
+        except ValueError as error:
+            return Response({"detail": str(error)}, status=status.HTTP_400_BAD_REQUEST)
 
         try:
-            periodo = parse_period(data.get("periodo"))
-
-            importe_recibo = parse_decimal(
-                data.get("importe_recibo"),
-                "El importe del recibo"
-            )
-
-            ajuste_efectivo = parse_decimal(
-                data.get("ajuste_efectivo"),
-                "El ajuste en efectivo"
-            )
-
-        except ValueError as e:
-            return Response(
-                {"detail": str(e)},
-                status=status.HTTP_400_BAD_REQUEST
-            )
-
-        if Salary.objects.filter(employee=employee, periodo=periodo).exists():
-            return Response(
-                {
-                    "detail":
-                    "Ya existe una liquidación para este empleado en ese período."
-                },
-                status=status.HTTP_409_CONFLICT
-            )
-
-        try:
-
-            with transaction.atomic():
-                salary = Salary.objects.create(
-                    employee=employee,
-                    periodo=periodo,
-                    fecha_pago_prevista=data.get("fecha_pago_prevista") or None,
-                    importe_recibo=importe_recibo,
-                    ajuste_efectivo=ajuste_efectivo,
-                    moneda=str(data.get("moneda", "ARS")).upper(),
-                    recibo_entregado=bool(data.get("recibo_entregado", False)),
-                    fecha_entrega_recibo=data.get("fecha_entrega_recibo") or None,
-                    recibo_firmado=bool(data.get("recibo_firmado", False)),
-                    transferencia_realizada=bool(
-                        data.get("transferencia_realizada", False)
-                    ),
-                    efectivo_entregado=bool(
-                        data.get("efectivo_entregado", False)
-                    ),
-                    observaciones=str(data.get("observaciones", "")).strip()
-                )
-
-        except (IntegrityError, ValueError):
+            salary, importes = RegistrarLiquidacion().ejecutar(request.user, entrada, archivos)
+        except LiquidacionRechazada as error:
+            return rechazo(error)
+        except OperacionNoCompletada as error:
             pp.pprint(traceback.format_exc())
+            return Response({"detail": str(error)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
 
-            return Response(
-                {"detail": "No se pudo crear la liquidación."},
-                status=status.HTTP_400_BAD_REQUEST
-            )
+        salary = SalaryDetailAPIView.get_salary(salary.id)
+        data = salary_to_dict(salary, detail=True)
+        data["importes"] = importes.to_dict()
 
-        return Response(
-            salary_to_dict(salary, detail=True),
-            status=status.HTTP_201_CREATED
-        )
+        return Response(data, status=status.HTTP_201_CREATED)
 
 
 # ====================== SALARY DETAIL ======================
@@ -297,7 +272,8 @@ class SalaryDetailAPIView(APIView):
 
     permission_classes = [requiere_seccion("sueldos")]
 
-    def get_salary(self, salary_id):
+    @staticmethod
+    def get_salary(salary_id):
         return Salary.objects.filter(
             id=salary_id
         ).select_related(
@@ -306,7 +282,8 @@ class SalaryDetailAPIView(APIView):
         ).prefetch_related(
             "discounts",
             "additionals",
-            "garnishments"
+            "garnishments",
+            "documents"
         ).first()
 
     def get(self, request, salary_id):
@@ -329,87 +306,13 @@ class SalaryDetailAPIView(APIView):
                 status=status.HTTP_404_NOT_FOUND
             )
 
-        data = request.data
-
         try:
-            if "periodo" in data:
-                periodo = parse_period(data["periodo"])
-
-                exists = Salary.objects.filter(
-                    employee=salary.employee,
-                    periodo=periodo
-                ).exclude(id=salary.id).exists()
-
-                if exists:
-                    return Response(
-                        {"detail": "Ya existe una liquidación para ese período."},
-                        status=status.HTTP_409_CONFLICT
-                    )
-
-                salary.periodo = periodo
-
-            if "importe_recibo" in data:
-                importe_recibo = parse_decimal(
-                    data["importe_recibo"],
-                    "El importe del recibo"
-                )
-
-                if salary.descuentos_total > importe_recibo:
-                    return Response(
-                        {
-                            "detail":
-                            "El recibo no puede ser menor al total de descuentos."
-                        },
-                        status=status.HTTP_400_BAD_REQUEST
-                    )
-
-                salary.importe_recibo = importe_recibo
-
-            if "ajuste_efectivo" in data:
-                salary.ajuste_efectivo = parse_decimal(
-                    data["ajuste_efectivo"],
-                    "El ajuste en efectivo"
-                )
-
-            if "fecha_pago_prevista" in data:
-                salary.fecha_pago_prevista = data["fecha_pago_prevista"] or None
-
-            if "moneda" in data:
-                salary.moneda = str(data["moneda"]).upper()
-
-            if "recibo_entregado" in data:
-                salary.recibo_entregado = bool(data["recibo_entregado"])
-
-            if "fecha_entrega_recibo" in data:
-                salary.fecha_entrega_recibo = data["fecha_entrega_recibo"] or None
-
-            if "recibo_firmado" in data:
-                salary.recibo_firmado = bool(data["recibo_firmado"])
-
-            if "transferencia_realizada" in data:
-                salary.transferencia_realizada = bool(
-                    data["transferencia_realizada"]
-                )
-
-            if "efectivo_entregado" in data:
-                salary.efectivo_entregado = bool(data["efectivo_entregado"])
-
-            if "observaciones" in data:
-                salary.observaciones = str(data["observaciones"]).strip()
-
-            if "anulado" in data:
-                salary.anulado = bool(data["anulado"])
-
-            with transaction.atomic():
-                salary.save()
-
-        except (IntegrityError, ValueError) as e:
+            ModificarLiquidacion().ejecutar(request.user, salary, dict(request.data))
+        except LiquidacionRechazada as error:
+            return rechazo(error)
+        except OperacionNoCompletada as error:
             pp.pprint(traceback.format_exc())
-
-            return Response(
-                {"detail": str(e) or "No se pudo actualizar la liquidación."},
-                status=status.HTTP_400_BAD_REQUEST
-            )
+            return Response({"detail": str(error)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
 
         salary = self.get_salary(salary.id)
 
@@ -424,8 +327,18 @@ class SalaryDetailAPIView(APIView):
                 status=status.HTTP_404_NOT_FOUND
             )
 
+        bloqueo = periodo_bloqueado(salary)
+
+        if bloqueo:
+            return bloqueo
+
+        archivos = [item.file for item in salary.documents.all()]
+
         with transaction.atomic():
             salary.delete()
+
+        for archivo in archivos:
+            archivo.delete(save=False)
 
         return Response(status=status.HTTP_204_NO_CONTENT)
 
@@ -459,19 +372,42 @@ class EmployeeSalaryAPIView(APIView):
             periodo=periodo
         ).prefetch_related(
             "discounts",
-            "additionals"
+            "additionals",
+            "garnishments",
+            "documents"
         ).first()
 
         return Response({
             "employee": employee_to_dict(employee),
             "periodo": periodo.strftime("%Y-%m"),
+            "estado_periodo": period_to_dict(periodo),
             "salary": salary_to_dict(salary, detail=True) if salary else None
         })
 
 
+class PeriodoCerrado(APIException):
+    status_code = status.HTTP_409_CONFLICT
+    default_detail = "El período está cerrado: no admite cambios."
+
+
+class BloqueoPeriodoCerradoMixin:
+    """Descuentos, adicionales, embargos y documentos de un período cerrado son de solo lectura."""
+
+    def initial(self, request, *args, **kwargs):
+        super().initial(request, *args, **kwargs)
+
+        if request.method in SAFE_METHODS:
+            return
+
+        salary = Salary.objects.filter(id=kwargs.get("salary_id")).only("periodo").first()
+
+        if salary and SalaryPeriod.esta_cerrado(salary.periodo):
+            raise PeriodoCerrado(f"El período {salary.periodo:%m/%Y} está cerrado: no admite cambios.")
+
+
 # ====================== DISCOUNTS ======================
 
-class SalaryDiscountListCreateAPIView(APIView):
+class SalaryDiscountListCreateAPIView(BloqueoPeriodoCerradoMixin, APIView):
 
     permission_classes = [requiere_seccion("sueldos")]
 
@@ -558,7 +494,7 @@ class SalaryDiscountListCreateAPIView(APIView):
         )
 
 
-class SalaryDiscountDetailAPIView(APIView):
+class SalaryDiscountDetailAPIView(BloqueoPeriodoCerradoMixin, APIView):
 
     permission_classes = [requiere_seccion("sueldos")]
 
@@ -638,7 +574,7 @@ class SalaryDiscountDetailAPIView(APIView):
 
 # ====================== ADDITIONALS ======================
 
-class SalaryAdditionalListCreateAPIView(APIView):
+class SalaryAdditionalListCreateAPIView(BloqueoPeriodoCerradoMixin, APIView):
 
     permission_classes = [requiere_seccion("sueldos")]
 
@@ -711,7 +647,7 @@ class SalaryAdditionalListCreateAPIView(APIView):
         )
 
 
-class SalaryAdditionalDetailAPIView(APIView):
+class SalaryAdditionalDetailAPIView(BloqueoPeriodoCerradoMixin, APIView):
 
     permission_classes = [requiere_seccion("sueldos")]
 
@@ -769,7 +705,7 @@ class SalaryAdditionalDetailAPIView(APIView):
         return Response(status=status.HTTP_204_NO_CONTENT)
 
 
-class SalaryGarnishmentListCreateAPIView(APIView):
+class SalaryGarnishmentListCreateAPIView(BloqueoPeriodoCerradoMixin, APIView):
     permission_classes = [requiere_seccion("sueldos")]
 
     def get_salary(self, salary_id):
@@ -789,7 +725,7 @@ class SalaryGarnishmentListCreateAPIView(APIView):
         return Response(garnishment_to_dict(item), status=status.HTTP_201_CREATED)
 
 
-class SalaryGarnishmentDetailAPIView(APIView):
+class SalaryGarnishmentDetailAPIView(BloqueoPeriodoCerradoMixin, APIView):
     permission_classes = [requiere_seccion("sueldos")]
 
     def get_item(self, salary_id, garnishment_id):
@@ -811,20 +747,235 @@ class SalaryGarnishmentDetailAPIView(APIView):
         return Response(status=status.HTTP_204_NO_CONTENT)
 
 
-def validate_garnishment(data, current=None):
-    item_type = data.get("type", current.type if current else SalaryGarnishment.Type.GARNISHMENT)
-    beneficiary_name = str(data.get("beneficiary_name", current.beneficiary_name if current else "") or "").strip()
-    if item_type not in SalaryGarnishment.Type.values: return None, "Seleccioná un tipo válido."
-    if not beneficiary_name: return None, "El destinatario es obligatorio."
-    try: importe = parse_positive_decimal(data.get("importe", current.importe if current else None), "El importe")
-    except ValueError as error: return None, str(error)
-    transferred = data.get("transferred", current.transferred if current else False)
-    if isinstance(transferred, str): transferred = transferred.lower() in ("true", "1", "yes")
-    transfer_date_raw = data.get("transfer_date", current.transfer_date if current else None)
-    transfer_date = None
-    if transfer_date_raw:
-        try: transfer_date = date.fromisoformat(str(transfer_date_raw))
-        except ValueError: return None, "La fecha de transferencia es inválida."
-    if transferred and not transfer_date: return None, "Indicá cuándo se realizó la transferencia."
-    if not transferred: transfer_date = None
-    return {"type": item_type, "beneficiary_name": beneficiary_name, "beneficiary_document": str(data.get("beneficiary_document", current.beneficiary_document if current else "") or "").strip(), "payment_reference": str(data.get("payment_reference", current.payment_reference if current else "") or "").strip(), "bank_account": str(data.get("bank_account", current.bank_account if current else "") or "").strip(), "importe": importe, "transferred": bool(transferred), "transfer_date": transfer_date, "notes": str(data.get("notes", current.notes if current else "") or "").strip()}, None
+# ====================== DOCUMENTS (CU-002-003) ======================
+
+class SalaryDocumentListCreateAPIView(BloqueoPeriodoCerradoMixin, APIView):
+    permission_classes = [requiere_seccion("sueldos")]
+
+    def post(self, request, salary_id):
+        salary = Salary.objects.filter(id=salary_id).first()
+
+        if not salary:
+            return Response({"detail": "Liquidación no encontrada."}, status=status.HTTP_404_NOT_FOUND)
+
+        tipo = request.data.get("tipo", SalaryDocument.Tipo.OTRO)
+        archivos = request.FILES.getlist("archivos") or request.FILES.getlist("file")
+
+        if tipo not in SalaryDocument.Tipo.values:
+            return Response({"detail": "Seleccioná un tipo de documento válido."}, status=status.HTTP_400_BAD_REQUEST)
+
+        if not archivos:
+            return Response({"detail": "Seleccioná al menos un archivo."}, status=status.HTTP_400_BAD_REQUEST)
+
+        for archivo in archivos:
+            if archivo.size > TAMANIO_MAXIMO_ARCHIVO:
+                return Response({"detail": f"«{archivo.name}» supera los 10 MB."}, status=status.HTTP_400_BAD_REQUEST)
+
+            if tipo == SalaryDocument.Tipo.COMPROBANTE and not archivo.name.lower().endswith(".pdf"):
+                return Response(
+                    {"detail": "El comprobante de transferencia tiene que ser un PDF."},
+                    status=status.HTTP_400_BAD_REQUEST
+                )
+
+        try:
+            documentos = [guardar_documento(salary, tipo, archivo) for archivo in archivos]
+        except OSError:
+            pp.pprint(traceback.format_exc())
+            return Response(
+                {"detail": "No se pudo cargar el archivo. Volvé a intentarlo."},
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR
+            )
+
+        return Response([document_to_dict(item) for item in documentos], status=status.HTTP_201_CREATED)
+
+
+class SalaryDocumentDetailAPIView(BloqueoPeriodoCerradoMixin, APIView):
+    permission_classes = [requiere_seccion("sueldos")]
+
+    def get_item(self, salary_id, document_id):
+        return SalaryDocument.objects.filter(id=document_id, salary_id=salary_id).first()
+
+    def get(self, request, salary_id, document_id):
+        item = self.get_item(salary_id, document_id)
+
+        if not item:
+            return Response({"detail": "Documento no encontrado."}, status=status.HTTP_404_NOT_FOUND)
+
+        try:
+            archivo = item.file.open("rb")
+        except OSError:
+            return Response({"detail": "El archivo no está disponible."}, status=status.HTTP_404_NOT_FOUND)
+
+        return FileResponse(
+            archivo,
+            as_attachment=True,
+            filename=item.original_name,
+            content_type=item.content_type or "application/octet-stream"
+        )
+
+    def delete(self, request, salary_id, document_id):
+        item = self.get_item(salary_id, document_id)
+
+        if not item:
+            return Response({"detail": "Documento no encontrado."}, status=status.HTTP_404_NOT_FOUND)
+
+        archivo = item.file
+        item.delete()
+        archivo.delete(save=False)
+
+        return Response(status=status.HTTP_204_NO_CONTENT)
+
+
+# ====================== PERIODS (CU-002-009, paso 5) ======================
+
+class SalaryPeriodAPIView(APIView):
+    permission_classes = [requiere_seccion("sueldos")]
+
+    def get(self, request, periodo):
+        try:
+            return Response(period_to_dict(parse_period(periodo)))
+        except ValueError as error:
+            return Response({"detail": str(error)}, status=status.HTTP_400_BAD_REQUEST)
+
+    def post(self, request, periodo):
+        """Cierra o reabre el período: {"cerrado": true|false}."""
+        try:
+            periodo = parse_period(periodo)
+        except ValueError as error:
+            return Response({"detail": str(error)}, status=status.HTTP_400_BAD_REQUEST)
+
+        if "cerrado" not in request.data:
+            return Response({"detail": "Indicá si el período se cierra o se reabre."}, status=status.HTTP_400_BAD_REQUEST)
+
+        cerrado = str(request.data.get("cerrado")).lower() in ("true", "1")
+        registro, _ = SalaryPeriod.objects.get_or_create(periodo=periodo)
+        registro.cerrado = cerrado
+        registro.cerrado_at = timezone.now() if cerrado else None
+        registro.cerrado_por = nombre_usuario(request.user) if cerrado else ""
+        registro.save()
+
+        return Response(period_to_dict(periodo))
+
+
+# ====================== EXPORT (CU-002-010) ======================
+
+ESTADOS_TRANSFERENCIA = {"SI": "Realizada", "NO": "Pendiente"}
+
+
+def filtrar_para_exportar(params):
+    periodo = parse_period(params.get("periodo"))
+
+    salaries = Salary.objects.filter(periodo=periodo).select_related(
+        "employee", "employee__group"
+    ).prefetch_related("discounts", "additionals", "garnishments").order_by(
+        "employee__apellido", "employee__nombre"
+    )
+
+    if params.get("empleado"):
+        salaries = salaries.filter(employee_id=params["empleado"]) if str(params["empleado"]).isdigit() else salaries.none()
+
+    if params.get("grupo"):
+        salaries = salaries.filter(employee__group_id=params["grupo"]) if str(params["grupo"]).isdigit() else salaries.none()
+
+    if params.get("gremio") and params["gremio"] != "TODOS":
+        salaries = salaries.filter(employee__gremio=params["gremio"])
+
+    estado = params.get("estado", "TODOS")
+
+    if estado == "LIQUIDADO":
+        salaries = salaries.filter(anulado=False)
+    elif estado == "ANULADO":
+        salaries = salaries.filter(anulado=True)
+    elif estado == "PENDIENTE":
+        salaries = salaries.none()
+
+    for clave, campo in (
+        ("transferencia", "transferencia_realizada"),
+        ("efectivo", "efectivo_entregado"),
+        ("recibo", "recibo_entregado"),
+    ):
+        if params.get(clave) in ESTADOS_TRANSFERENCIA:
+            salaries = salaries.filter(**{campo: params[clave] == "SI"})
+
+    busqueda = str(params.get("busqueda", "")).strip()
+
+    if busqueda:
+        salaries = salaries.filter(
+            models.Q(employee__nombre__icontains=busqueda)
+            | models.Q(employee__apellido__icontains=busqueda)
+            | models.Q(employee__gremio__icontains=busqueda)
+        )
+
+    return periodo, list(salaries)
+
+
+class SalaryExportAPIView(APIView):
+    permission_classes = [requiere_seccion("sueldos")]
+
+    def get(self, request):
+        formato = str(request.query_params.get("formato", "")).lower()
+
+        if formato not in ("pdf", "xlsx"):
+            return Response({"detail": "Seleccioná el formato: PDF o XLSX."}, status=status.HTTP_400_BAD_REQUEST)
+
+        try:
+            periodo, salaries = filtrar_para_exportar(request.query_params)
+        except ValueError as error:
+            return Response({"detail": str(error)}, status=status.HTTP_400_BAD_REQUEST)
+
+        if not salaries:
+            return Response(
+                {"detail": "No hay liquidaciones para exportar con el período y los filtros elegidos."},
+                status=status.HTTP_404_NOT_FOUND
+            )
+
+        filas = []
+        totales = {clave: 0 for clave in (
+            "importe_recibo", "total_descuentos", "total_adicionales",
+            "ajuste_efectivo", "importe_final", "total_embargos",
+        )}
+
+        for salary in salaries:
+            fila = {
+                "empleado": f"{salary.employee.apellido}, {salary.employee.nombre}",
+                "gremio": salary.employee.gremio or "-",
+                "grupo": salary.employee.group.nombre if salary.employee.group_id else "-",
+                "estado": "Anulada" if salary.anulado else "Liquidada",
+                "transferencia_estado": "Realizada" if salary.transferencia_realizada else "Pendiente",
+                "importe_recibo": salary.importe_recibo,
+                "total_descuentos": salary.descuentos_total,
+                "total_adicionales": salary.adicionales_total,
+                "ajuste_efectivo": salary.ajuste_efectivo,
+                "importe_final": salary.sueldo_total,
+                "total_embargos": salary.garnishments_total,
+            }
+            filas.append(fila)
+
+            if not salary.anulado:
+                for clave in totales:
+                    totales[clave] += fila[clave]
+
+        titulo = f"Resumen de liquidaciones {periodo:%m/%Y}"
+        anuladas = sum(1 for salary in salaries if salary.anulado)
+        subtitulo = f"{len(salaries)} liquidaciones" + (
+            f" ({anuladas} anuladas, no suman en los totales)" if anuladas else ""
+        )
+        nombre = f"liquidaciones-{periodo:%Y-%m}.{formato}"
+
+        try:
+            if formato == "pdf":
+                contenido = exportar_pdf(titulo, subtitulo, filas, totales)
+                content_type = "application/pdf"
+            else:
+                contenido = exportar_xlsx(titulo, filas, totales)
+                content_type = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        except Exception:
+            pp.pprint(traceback.format_exc())
+            return Response(
+                {"detail": "No se pudo generar el archivo. Volvé a intentarlo."},
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR
+            )
+
+        response = HttpResponse(contenido, content_type=content_type)
+        response["Content-Disposition"] = f'attachment; filename="{nombre}"'
+        return response

@@ -340,3 +340,21 @@ class EmployeePositionDetailAPIView(APIView):
             return Response({"detail": "Cargo no encontrado."}, status=status.HTTP_404_NOT_FOUND)
         position.delete()
         return Response(status=status.HTTP_204_NO_CONTENT)
+
+
+# =========================================================
+# GET /api/empleados/opciones/
+# Lista liviana (id y nombre) para vincular gastos o beneficiarios
+# de IVA a un empleado sin requerir la sección Empleados.
+# =========================================================
+
+class EmployeeOptionsAPIView(APIView):
+    permission_classes = [requiere_seccion("empleados", "gastos", "reintegro_iva", "dashboard")]
+
+    def get(self, request):
+        return Response({
+            "employees": [
+                {"id": item.id, "nombre": f"{item.apellido}, {item.nombre}", "activo": item.fecha_baja is None}
+                for item in Employee.objects.order_by("apellido", "nombre")
+            ]
+        })

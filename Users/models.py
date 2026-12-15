@@ -18,6 +18,8 @@ from Tenancy.models import TenantScopedModel
 # Catálogo de secciones del sistema: (clave, nombre, descripción, ícono)
 SECCIONES = [
     ("inicio", "Inicio", "Tablero con el resumen de efectivo y totales del período.", "pi pi-home"),
+    ("sandbox", "Omega Sandbox", "Simulación de escenarios de sueldos y gastos, con asistencia opcional de IA.", "pi pi-sparkles"),
+    ("dashboard", "Dashboard histórico", "Evolución de sueldos, reintegros, préstamos y gastos, con variaciones entre períodos.", "pi pi-chart-bar"),
     ("empleados", "Empleados", "Legajos, vacaciones, horarios, grupos y cargos.", "pi pi-id-card"),
     ("sueldos", "Sueldos", "Liquidación de sueldos, descuentos, adicionales y embargos.", "pi pi-wallet"),
     ("prestamos", "Préstamos", "Préstamos al personal y sus cuotas.", "pi pi-money-bill"),

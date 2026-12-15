@@ -48,6 +48,7 @@ def installment_to_dict(item):
 
 
 def loan_to_dict(loan, include_installments=False):
+    anulado = loan.status == Loan.Status.CANCELLED
     paid = loan.paid_amount
     current_period = timezone.localdate().replace(day=1)
     collected_this_month = loan.installments.filter(
@@ -67,9 +68,10 @@ def loan_to_dict(loan, include_installments=False):
         "external_document": loan.external_document,
         "total_amount": loan.total_amount,
         "paid_amount": paid,
-        "balance": max(loan.total_amount - paid, Decimal("0")),
+        # Un préstamo anulado no es deuda: sin saldo, cuotas vencidas ni próxima cuota.
+        "balance": Decimal("0") if anulado else max(loan.total_amount - paid, Decimal("0")),
         "collected_this_month": collected_this_month,
-        "overdue_installments": overdue_installments,
+        "overdue_installments": 0 if anulado else overdue_installments,
         "delivery_date": loan.delivery_date,
         "first_installment_period": loan.first_installment_period,
         "installment_count": loan.installment_count,
@@ -81,7 +83,7 @@ def loan_to_dict(loan, include_installments=False):
     pending = loan.installments.exclude(
         status__in=[LoanInstallment.Status.PAID, LoanInstallment.Status.SKIPPED]
     ).order_by("number").first()
-    if pending:
+    if pending and not anulado:
         data["next_installment"] = installment_to_dict(pending)
     if include_installments:
         data["installments"] = [installment_to_dict(item) for item in loan.installments.all()]

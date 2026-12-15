@@ -7,7 +7,7 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from Users.permissions import requiere_seccion
-from Employees.models import EmployeeGroup
+from Employees.models import Employee, EmployeeGroup
 
 from .models import VatBeneficiary, VatRefundDetail
 
@@ -30,8 +30,20 @@ def parse_amount(value):
         return None
 
 
+def read_employee(data, current=None):
+    """CU-003: vínculo opcional con un empleado. Devuelve (empleado, error)."""
+    employee_id = data.get("employee_id", current.employee_id if current else None)
+    if not employee_id:
+        return None, None
+    employee = Employee.objects.filter(id=employee_id).first()
+    return employee, (None if employee else "Empleado inválido.")
+
+
 def beneficiary_to_dict(item, period=None):
-    data = {"id": item.id, "nombre": item.nombre, "apellido": item.apellido, "delivery_method": item.delivery_method}
+    data = {
+        "id": item.id, "nombre": item.nombre, "apellido": item.apellido, "delivery_method": item.delivery_method,
+        "employee": ({"id": item.employee_id, "nombre": f"{item.employee.apellido}, {item.employee.nombre}"} if item.employee_id else None),
+    }
     if period:
         summary = item.details.filter(period=period).aggregate(total=Sum("amount"), count=Count("id"))
         data.update({"period": period, "total": summary["total"] or Decimal("0"), "detail_count": summary["count"]})
@@ -57,7 +69,7 @@ class VatBeneficiaryListCreateAPIView(APIView):
         period = parse_period(request.query_params.get("periodo"))
         if not period:
             return Response({"detail": "Período inválido."}, status=400)
-        beneficiaries = VatBeneficiary.objects.all()
+        beneficiaries = VatBeneficiary.objects.select_related("employee")
         rows = [beneficiary_to_dict(item, period) for item in beneficiaries]
         cash_total = sum((row["total"] for row in rows if row["delivery_method"] == VatBeneficiary.DeliveryMethod.CASH), Decimal("0"))
         transfer_total = sum((row["total"] for row in rows if row["delivery_method"] == VatBeneficiary.DeliveryMethod.TRANSFER), Decimal("0"))
@@ -82,9 +94,12 @@ class VatBeneficiaryListCreateAPIView(APIView):
             errors["apellido"] = "El apellido es obligatorio."
         if delivery_method not in VatBeneficiary.DeliveryMethod.values:
             errors["delivery_method"] = "Seleccioná un medio de entrega válido."
+        employee, employee_error = read_employee(request.data)
+        if employee_error:
+            errors["employee_id"] = employee_error
         if errors:
             return Response({"detail": "Revisá los datos ingresados.", "errors": errors}, status=400)
-        item = VatBeneficiary.objects.create(nombre=nombre, apellido=apellido, delivery_method=delivery_method)
+        item = VatBeneficiary.objects.create(nombre=nombre, apellido=apellido, delivery_method=delivery_method, employee=employee)
         return Response(beneficiary_to_dict(item), status=status.HTTP_201_CREATED)
 
 
@@ -109,10 +124,14 @@ class VatBeneficiaryDetailAPIView(APIView):
             return Response({"detail": "El nombre y el apellido son obligatorios."}, status=400)
         if delivery_method not in VatBeneficiary.DeliveryMethod.values:
             return Response({"detail": "Seleccioná un medio de entrega válido."}, status=400)
+        employee, employee_error = read_employee(request.data, item)
+        if employee_error:
+            return Response({"detail": employee_error, "errors": {"employee_id": employee_error}}, status=400)
         item.nombre = nombre
         item.apellido = apellido
         item.delivery_method = delivery_method
-        item.save(update_fields=["nombre", "apellido", "delivery_method", "updated_at"])
+        item.employee = employee
+        item.save(update_fields=["nombre", "apellido", "delivery_method", "employee", "updated_at"])
         return Response(beneficiary_to_dict(item))
 
     def delete(self, request, beneficiary_id):

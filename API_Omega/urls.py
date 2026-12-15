@@ -21,6 +21,8 @@ import Employees.views as Employees_views
 import Employees.vacations as Employees_vacations
 import Employees.schedules as Employees_schedules
 import Employees.portal as Employees_portal
+import Dashboard.views as Dashboard_views
+import Sandbox.views as Sandbox_views
 import Salaries.views as Salaries_views
 import Loans.views as Loans_views
 import VatRefunds.views as VatRefunds_views
@@ -52,6 +54,7 @@ urlpatterns = [
 
     # EMPLEADOS
     path('api/empleados/', Employees_views.EmployeeListCreateAPIView.as_view(), name='employee-list-create'),
+    path('api/empleados/opciones/', Employees_views.EmployeeOptionsAPIView.as_view(), name='employee-options'),
     path('api/empleados/<int:employee_id>/', Employees_views.EmployeeDetailAPIView.as_view(), name='employee-retrieve-update'),
     path('api/empleados/<int:employee_id>/baja/', Employees_views.EmployeeDeactivateAPIView.as_view(), name='employee-deactivate'),
     path('api/empleados/<int:employee_id>/reincorporar/', Employees_views.EmployeeReactivateAPIView.as_view(), name='employee-reactivate'),
@@ -88,6 +91,24 @@ path('api/salarios/<int:salary_id>/adicionales/', Salaries_views.SalaryAdditiona
 path('api/salarios/<int:salary_id>/adicionales/<int:additional_id>/', Salaries_views.SalaryAdditionalDetailAPIView.as_view(), name='salary-additional-detail'),
 path('api/salarios/<int:salary_id>/embargos/', Salaries_views.SalaryGarnishmentListCreateAPIView.as_view(), name='salary-garnishment-list-create'),
 path('api/salarios/<int:salary_id>/embargos/<int:garnishment_id>/', Salaries_views.SalaryGarnishmentDetailAPIView.as_view(), name='salary-garnishment-detail'),
+path('api/salarios/<int:salary_id>/documentos/', Salaries_views.SalaryDocumentListCreateAPIView.as_view(), name='salary-document-list-create'),
+path('api/salarios/<int:salary_id>/documentos/<int:document_id>/', Salaries_views.SalaryDocumentDetailAPIView.as_view(), name='salary-document-detail'),
+path('api/salarios/periodos/<str:periodo>/', Salaries_views.SalaryPeriodAPIView.as_view(), name='salary-period'),
+path('api/sandbox/base/', Sandbox_views.SandboxBaseAPIView.as_view(), name='sandbox-base'),
+path('api/sandbox/simular/', Sandbox_views.SandboxSimulateAPIView.as_view(), name='sandbox-simulate'),
+path('api/sandbox/comparar/', Sandbox_views.SandboxCompareAPIView.as_view(), name='sandbox-compare'),
+path('api/sandbox/ia/estado/', Sandbox_views.SandboxAiStatusAPIView.as_view(), name='sandbox-ai-status'),
+path('api/sandbox/ia/proponer/', Sandbox_views.SandboxProposeAPIView.as_view(), name='sandbox-ai-propose'),
+path('api/sandbox/ia/explicar/', Sandbox_views.SandboxExplainAPIView.as_view(), name='sandbox-ai-explain'),
+path('api/sandbox/escenarios/', Sandbox_views.SandboxScenarioListAPIView.as_view(), name='sandbox-scenarios'),
+path('api/sandbox/escenarios/<int:scenario_id>/', Sandbox_views.SandboxScenarioDetailAPIView.as_view(), name='sandbox-scenario-detail'),
+path('api/dashboard/', Dashboard_views.DashboardAPIView.as_view(), name='dashboard'),
+path('api/dashboard/opciones/', Dashboard_views.DashboardOptionsAPIView.as_view(), name='dashboard-options'),
+path('api/dashboard/desglose/', Dashboard_views.DashboardBreakdownAPIView.as_view(), name='dashboard-breakdown'),
+path('api/dashboard/movimientos/', Dashboard_views.DashboardMovementsAPIView.as_view(), name='dashboard-movements'),
+path('api/dashboard/comprobantes/<str:rubro>/<int:documento_id>/', Dashboard_views.DashboardReceiptAPIView.as_view(), name='dashboard-receipt'),
+path('api/dashboard/exportar/', Dashboard_views.DashboardExportAPIView.as_view(), name='dashboard-export'),
+path('api/salarios/exportar/', Salaries_views.SalaryExportAPIView.as_view(), name='salary-export'),
 
     # PRESTAMOS
     path('api/prestamos/', Loans_views.LoanListCreateAPIView.as_view(), name='loan-list-create'),
