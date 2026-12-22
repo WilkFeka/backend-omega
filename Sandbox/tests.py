@@ -13,7 +13,7 @@ from Salaries.models import Salary
 from Tenancy.context import tenant_context
 from Tenancy.models import TenantMembership
 
-from .ia import AsistenteNoDisponible, IAsistenteIA, OllamaAdapter
+from .ia import AsistenteDemorado, AsistenteNoDisponible, IAsistenteIA, OllamaAdapter
 from .models import Scenario
 
 AGO = date(2026, 8, 1)
@@ -22,11 +22,13 @@ AGO = date(2026, 8, 1)
 class AsistenteFalso(IAsistenteIA):
     """Otro 'proveedor' que cumple la interfaz objetivo: los clientes no notan la diferencia."""
 
-    def __init__(self, propuesta=None, explicacion="", falla=False):
-        self.propuesta, self.explicacion, self.falla = propuesta, explicacion, falla
+    def __init__(self, propuesta=None, explicacion="", falla=False, demora=False):
+        self.propuesta, self.explicacion, self.falla, self.demora = propuesta, explicacion, falla, demora
         self.contextos = []
 
     def generarPropuesta(self, instruccion, contexto):
+        if self.demora:
+            raise AsistenteDemorado("La asistencia de IA tardó demasiado en responder.")
         if self.falla:
             raise AsistenteNoDisponible("La asistencia de IA no está disponible en este momento.")
         self.contextos.append(contexto)
@@ -72,6 +74,28 @@ class OllamaAdapterTests(TenantApiTestCase):
         for error in (ConnectionError("refused"), TimeoutError("timed out"), RuntimeError("model not found")):
             with self.assertRaises(AsistenteNoDisponible):
                 OllamaAdapter(cliente=ClienteOllamaFalso(error=error)).generarExplicacion({})
+
+    def test_la_demora_se_distingue_de_la_falta_de_ia(self):
+        with self.assertRaises(AsistenteDemorado):
+            OllamaAdapter(cliente=ClienteOllamaFalso(error=TimeoutError("timed out"))).generarPropuesta("x", {})
+        try:
+            OllamaAdapter(cliente=ClienteOllamaFalso(error=ConnectionError("refused"))).generarPropuesta("x", {})
+        except AsistenteNoDisponible as exc:
+            self.assertNotIsInstance(exc, AsistenteDemorado)
+
+    def test_mantiene_el_modelo_cargado_y_precalienta_las_instrucciones(self):
+        cliente = ClienteOllamaFalso()
+        adaptador = OllamaAdapter(cliente=cliente, modelo="modelo-x")
+
+        adaptador.precalentar()
+        adaptador.generarPropuesta("subir sueldos", {})
+
+        precalentado, real = cliente.llamadas
+        self.assertEqual(precalentado["messages"][0], real["messages"][0])  # mismo prefijo: Ollama lo reutiliza
+        self.assertTrue(real["keep_alive"])
+
+    def test_precalentar_no_falla_si_la_ia_no_esta(self):
+        OllamaAdapter(cliente=ClienteOllamaFalso(error=ConnectionError("refused"))).precalentar()
 
 
 class SandboxApiTests(TenantApiTestCase):
@@ -360,6 +384,19 @@ class SandboxIaTests(SandboxApiTests):
             "hipoteticos": [], "supuestos": "", "no_admitidas": [],
         }))
         self.assertEqual(respuesta.status_code, 422)
+
+    def test_ia_demorada_devuelve_504_sin_marcarla_como_no_disponible(self):
+        respuesta = self.proponer(AsistenteFalso(demora=True))
+        self.assertEqual(respuesta.status_code, 504)
+        self.assertTrue(respuesta.data["ia_disponible"])
+
+    def test_el_contexto_de_la_propuesta_no_lleva_importes(self):
+        asistente = AsistenteFalso(propuesta={"aclaracion": "¿Cuánto?", "ajustes": [], "hipoteticos": [], "supuestos": "", "no_admitidas": []})
+        self.proponer(asistente)
+        elementos = asistente.contextos[0]["elementos"]
+        self.assertTrue(elementos)
+        self.assertTrue(all("importe" not in e and "moneda" not in e for e in elementos))
+        self.assertTrue(all(e["clave"] and e["descripcion"] for e in elementos))
 
     def test_ia_caida_devuelve_503_y_lo_manual_sigue(self):
         self.assertEqual(self.proponer(AsistenteFalso(falla=True)).status_code, 503)

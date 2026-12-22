@@ -29,7 +29,7 @@ from .escenario import (
     periodo_del_mes,
     validar,
 )
-from .ia import AsistenteNoDisponible, IAsistenteIA
+from .ia import AsistenteDemorado, AsistenteNoDisponible, IAsistenteIA
 
 
 class PropuestaNoUtilizable(EscenarioError):
@@ -269,8 +269,10 @@ def hechos_para_redactar(configuracion, resultados, comparacion=None):
 def contexto_base(base, configuracion):
     return {
         "periodo": base["periodo"],
+        # Sin importes ni monedas: la IA no calcula, solo identifica a qué elementos se refiere el pedido.
+        # Cuanto más corto el contexto, antes responde el modelo en un servidor sin GPU.
         "elementos": [
-            {k: e[k] for k in ("clave", "tipo", "descripcion", "moneda", "importe", "grupo", "puesto", "categoria") if e.get(k)}
+            {k: e[k] for k in ("clave", "descripcion", "grupo", "puesto", "categoria") if e.get(k)}
             for e in base["elementos"]
         ],
         "grupos": base.get("criterios", {}).get("grupo", []),
@@ -593,4 +595,4 @@ def normalizar_numero(texto):
     return re.sub(r"[.,]", "", texto)
 
 
-__all__ = ["ProponerCambiosIA", "ExplicarResultadosIA", "AsistenteNoDisponible", "PropuestaNoUtilizable", "ExplicacionInconsistente"]
+__all__ = ["ProponerCambiosIA", "ExplicarResultadosIA", "AsistenteNoDisponible", "AsistenteDemorado", "PropuestaNoUtilizable", "ExplicacionInconsistente"]
