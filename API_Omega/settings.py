@@ -181,4 +181,7 @@ MAILERS = {
 # En producción (DonWeb) Ollama corre como servicio interno del mismo servidor.
 OLLAMA_HOST = os.environ.get("OLLAMA_HOST", "http://127.0.0.1:11434")
 OLLAMA_MODEL = os.environ.get("OLLAMA_MODEL", "qwen2.5:3b")
-OLLAMA_TIMEOUT = float(os.environ.get("OLLAMA_TIMEOUT", "120"))
+# En CPU sin GPU, la primera consulta (cargar el modelo y leer el contexto) puede superar el minuto.
+OLLAMA_TIMEOUT = float(os.environ.get("OLLAMA_TIMEOUT", "300"))
+# Mantiene el modelo cargado entre consultas, así Ollama reutiliza las instrucciones ya procesadas.
+OLLAMA_KEEP_ALIVE = os.environ.get("OLLAMA_KEEP_ALIVE", "30m")
